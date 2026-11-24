@@ -15,23 +15,23 @@ class DirectiveTests(unittest.TestCase):
 
     def test_first_line(self):
         d, text = parse("syntax import a.b\nx = 1\n")
-        self.assertEqual((d.module_name, d.lineno), ("a.b", 1))
+        self.assertEqual((d.module_name, d.lineno), ("a.b", 1)) # type: ignore
         self.assertEqual(text, "\nx = 1\n")  # directive line blanked, line count unchanged
 
     def test_after_comments_shebang_and_blank_lines(self):
         src = "#!/usr/bin/env python\n# -*- coding: utf-8 -*-\n\n# comment\nsyntax import m  # trailing comment\nx = 1\n"
         d, text = parse(src)
-        self.assertEqual((d.module_name, d.lineno), ("m", 5))
+        self.assertEqual((d.module_name, d.lineno), ("m", 5)) # type: ignore
         self.assertEqual(text.splitlines()[4], "")
         self.assertEqual(len(text.splitlines()), len(src.splitlines()))
 
     def test_after_docstring(self):
         d, _ = parse('"""module doc\nmulti-line"""\n# c\nsyntax import m\nfrom __future__ import annotations\n')
-        self.assertEqual((d.module_name, d.lineno), ("m", 4))
+        self.assertEqual((d.module_name, d.lineno), ("m", 4)) # type: ignore
 
     def test_backslash_continuation(self):
         d, text = parse("syntax import \\\n    pkg.mod\nx = 1\n")
-        self.assertEqual((d.module_name, d.lineno, d.end_lineno), ("pkg.mod", 1, 2))
+        self.assertEqual((d.module_name, d.lineno, d.end_lineno), ("pkg.mod", 1, 2)) # type: ignore
         self.assertEqual(text, "\n\nx = 1\n")
 
     def assertDirectiveError(self, src, lineno, fragment):
@@ -69,14 +69,14 @@ class DirectiveTests(unittest.TestCase):
 
     def test_directive_text_inside_string_is_ignored(self):
         d, _ = parse('syntax import m\ns = """\nsyntax import other\n"""\n')
-        self.assertEqual(d.module_name, "m")
+        self.assertEqual(d.module_name, "m") # type: ignore
 
     def test_untokenizable_custom_syntax_still_checked(self):
         # an unclosed triple quote breaks tokenize; the duplicate is still found by the line scan
         src = "syntax import a\nx = 1\nsyntax import b\ns = '''\n"
         self.assertDirectiveError(src, 3, "only one")
         d, _ = parse("syntax import a\ns = '''\n")
-        self.assertEqual(d.module_name, "a")
+        self.assertEqual(d.module_name, "a") # type: ignore
 
     def test_plain_identifier_named_syntax_is_fine(self):
         d, _ = parse("syntax = 1\nprint(syntax)\n")

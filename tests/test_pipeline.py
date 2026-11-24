@@ -71,7 +71,7 @@ class PipelineTests(TempModulesMixin):
         ns = run_source(src, "<t>")
         self.assertEqual(ns["out"], [1, 1])
         self.assertTrue(ns["__doubled__"])
-        import doubler
+        import doubler # type: ignore
         text, original, ctx = doubler.RECORD[-1]
         self.assertEqual(text, original)
         self.assertEqual(ctx, {})
@@ -81,7 +81,7 @@ class PipelineTests(TempModulesMixin):
 
     def test_syntax_module_importable_as_normal_module(self):
         self.write("doubler.py", DOUBLER)
-        import doubler
+        import doubler # type: ignore
         self.assertTrue(callable(doubler.text_editor))
 
     def test_missing_exports(self):
@@ -231,7 +231,7 @@ def ast_editor(tree, line_map, context):
     return tree
 ''')
         run_source("syntax import peek\n", "peek.spy")
-        import peek
+        import peek # type: ignore
         self.assertEqual((peek.SEEN[0].filename, peek.SEEN[0].module_name), ("peek.spy", "peek"))
         self.assertIsNone(syntax_import.get_current_source())
 

@@ -9,11 +9,11 @@ class LineMapTests(unittest.TestCase):
         self.assertEqual(LineMap.coerce([3, None, 5]).to_dict(), {1: 3, 2: None, 3: 5})
         self.assertEqual(LineMap.coerce({2: 7}).get(2), 7)
         with self.assertRaises(TypeError):
-            LineMap.coerce("bad")
+            LineMap.coerce("bad") # type: ignore
         with self.assertRaises(TypeError):
-            LineMap({0: 1})
+            LineMap({0: 1}) # type: ignore
         with self.assertRaises(TypeError):
-            LineMap({1: "x"})
+            LineMap({1: "x"}) # type: ignore
 
     def test_resolve_falls_back_to_previous_then_next(self):
         m = LineMap({1: None, 2: 10, 3: None, 4: 20})

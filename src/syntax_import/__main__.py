@@ -6,7 +6,7 @@ import sys
 import traceback
 
 from . import core, importer
-from .core import SHOW_MODIFIED, SHOW_ORIGINAL, SyntaxModuleError
+from .core import _SHOW_MODIFIED, _SHOW_ORIGINAL, SyntaxModuleError
 
 _INTERNAL_FILES = {os.path.abspath(getattr(m, "__file__", "") or "") for m in (core, importer)}
 _INTERNAL_FILES.add(os.path.abspath(__file__))
@@ -36,7 +36,7 @@ def main(argv=None) -> int:
     parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the script")
     ns = parser.parse_args(argv)
 
-    show = SHOW_MODIFIED if ns.show_modified else SHOW_ORIGINAL
+    show = _SHOW_MODIFIED if ns.show_modified else _SHOW_ORIGINAL
     path = ns.file
     if not ns.no_import_hook:
         importer.install_import_hook(tuple(ns.ext or importer.DEFAULT_EXTENSIONS), show=show)

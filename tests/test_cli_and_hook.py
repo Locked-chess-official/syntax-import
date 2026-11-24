@@ -79,11 +79,11 @@ class ImportHookTests(TempModulesMixin):
         self.write("hooked_pkg/__init__.spy", "syntax import syntax_import.examples.unless\nflag = 1\nunless flag:\n    flag = 2\n")
         self.write("hooked_pkg/sub.spy", "from . import flag\ndoubled = flag * 2\n")
         with self.assertRaises(ImportError):
-            import hooked_mod  # noqa: F401  hook not installed yet
+            import hooked_mod  # type: ignore
         f1 = syntax_import.install_import_hook()
         self.assertIs(syntax_import.install_import_hook(), f1)   # installing twice is harmless
-        import hooked_mod
-        import hooked_pkg.sub
+        import hooked_mod  # type: ignore
+        import hooked_pkg.sub  # type: ignore
         self.assertEqual(hooked_mod.value, 6)
         self.assertEqual(hooked_mod.__name__, "hooked_mod")
         self.assertEqual(hooked_pkg.sub.doubled, 2)
@@ -93,9 +93,11 @@ class ImportHookTests(TempModulesMixin):
         self.write("boom_mod.spy", "syntax import syntax_import.examples.pipe\nx = [1]\n    |> len\ny = 1 / 0\n")
         syntax_import.install_import_hook()
         try:
-            import boom_mod  # noqa: F401
+            import boom_mod  # type: ignore
         except ZeroDivisionError as exc:
             fr = traceback.extract_tb(exc.__traceback__)[-1]
+        else:
+            self.fail("boom_mod did not raise ZeroDivisionError")
         self.assertTrue(fr.filename.endswith("boom_mod.spy"))
         self.assertEqual((fr.lineno, fr.line), (4, "y = 1 / 0"))
 

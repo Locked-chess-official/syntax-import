@@ -1,7 +1,7 @@
 import traceback
 import unittest
 
-from syntax_import import DelegationStep, LineMap, run_file, run_source, transform
+from syntax_import import DelegationStep, run_file, run_source, transform
 
 from .helpers import TempModulesMixin
 
@@ -77,7 +77,7 @@ class DelegationTests(TempModulesMixin):
         self.assertEqual(ns["out"], [1, 1])
         self.assertTrue(ns["header_seen"])
 
-        import combo, header, twice
+        import combo, header, twice # type: ignore
         self.assertEqual(combo.TRACE, [("header", 0), ("twice", 1)])
         _, h_text, h_orig, h_ctx = header.CALLS[0]
         _, t_text, t_orig, t_ctx = twice.CALLS[0]
@@ -112,6 +112,8 @@ class DelegationTests(TempModulesMixin):
             run_file(path)
         except ZeroDivisionError as exc:
             fr = traceback.extract_tb(exc.__traceback__)[-1]
+        else:
+            self.fail("Expected ZeroDivisionError")
         self.assertEqual((fr.filename, fr.lineno, fr.line), (path, 5, "c = 1 / 0"))
 
     def test_syntax_error_from_delegated_module_is_mapped(self):
@@ -128,7 +130,7 @@ text_editor, ast_editor = make_composite("combo")
 ''')
         ns = run_source("syntax import outer\nl = []\ntwice: l.append(0)\n", "o.spy")
         self.assertEqual(ns["l"], [0, 0])
-        import twice
+        import twice # type: ignore
         ctx = twice.CALLS[0][3]
         self.assertEqual(ctx["delegation_chain"], ("outer", "combo"))
         self.assertEqual(ctx["line_map"].get(4), 3)

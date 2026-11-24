@@ -7,7 +7,7 @@ import os
 import sys
 from typing import Iterable, Optional, Sequence
 
-from .core import SHOW_ORIGINAL, _decode, exec_transformed, transform
+from .core import _SHOW_ORIGINAL, _decode, exec_transformed, transform
 
 __all__ = ["DEFAULT_EXTENSIONS", "SyntaxImportFinder", "SyntaxImportLoader",
            "install_import_hook", "uninstall_import_hook"]
@@ -16,7 +16,7 @@ DEFAULT_EXTENSIONS = (".spy",)
 
 
 class SyntaxImportLoader(importlib.abc.Loader):
-    def __init__(self, fullname: str, path: str, show: str = SHOW_ORIGINAL):
+    def __init__(self, fullname: str, path: str, show: str = _SHOW_ORIGINAL):
         self.name = fullname
         self.path = path
         self.show = show
@@ -42,7 +42,7 @@ class SyntaxImportLoader(importlib.abc.Loader):
 class SyntaxImportFinder(importlib.abc.MetaPathFinder):
     """Look for ``<name><extension>`` (or ``<name>/__init__<extension>``) on ``sys.path`` or a package ``__path__``."""
 
-    def __init__(self, extensions: Sequence[str] = DEFAULT_EXTENSIONS, show: str = SHOW_ORIGINAL):
+    def __init__(self, extensions: Sequence[str] = DEFAULT_EXTENSIONS, show: str = _SHOW_ORIGINAL):
         self.extensions = tuple(extensions)
         self.show = show
 
@@ -70,7 +70,7 @@ class SyntaxImportFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-def install_import_hook(extensions: Iterable[str] = DEFAULT_EXTENSIONS, show: str = SHOW_ORIGINAL) -> SyntaxImportFinder:
+def install_import_hook(extensions: Iterable[str] = DEFAULT_EXTENSIONS, show: str = _SHOW_ORIGINAL) -> SyntaxImportFinder:
     """Install the import hook. Installing the same configuration twice is harmless.
 
     The finder is inserted before the standard ``PathFinder`` (otherwise a directory containing

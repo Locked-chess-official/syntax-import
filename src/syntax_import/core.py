@@ -51,8 +51,8 @@ __all__ = [
     "modified_filename",
 ]
 
-SHOW_ORIGINAL = "original"
-SHOW_MODIFIED = "modified"
+_SHOW_ORIGINAL = "original"
+_SHOW_MODIFIED = "modified"
 
 
 class DirectiveError(SyntaxError):
@@ -458,20 +458,20 @@ def remap_tree(tree: ast.AST, line_map: LineMap, new_lines: List[str], old_lines
             old_eln = old_ln
         start_same = line_map.get(ln) == old_ln and _line_at(new_lines, ln) == _line_at(old_lines, old_ln)
         end_same = line_map.get(eln) == old_eln and _line_at(new_lines, eln) == _line_at(old_lines, old_eln)
-        node.lineno = old_ln
+        node.lineno = old_ln # type: ignore
         if not start_same:
-            node.col_offset = _indent_bytes(_line_at(old_lines, old_ln))
+            node.col_offset = _indent_bytes(_line_at(old_lines, old_ln)) # type: ignore
         if hasattr(node, "end_lineno"):
-            node.end_lineno = old_eln
+            node.end_lineno = old_eln # type: ignore
             if not end_same or getattr(node, "end_col_offset", None) is None:
-                node.end_col_offset = max(_len_bytes(_line_at(old_lines, old_eln)), 0)
-            if old_ln == old_eln and node.end_col_offset is not None and node.end_col_offset < node.col_offset:
-                node.end_col_offset = max(node.col_offset, _len_bytes(_line_at(old_lines, old_eln)))
+                node.end_col_offset = max(_len_bytes(_line_at(old_lines, old_eln)), 0) # type: ignore
+            if old_ln == old_eln and node.end_col_offset is not None and node.end_col_offset < node.col_offset: # type: ignore
+                node.end_col_offset = max(node.col_offset, _len_bytes(_line_at(old_lines, old_eln))) # type: ignore
     return tree
 
 
 # --------------------------------------------------------------------------- main pipeline
-def transform(source: Union[str, bytes], filename: str = "<string>", *, show: str = SHOW_ORIGINAL) -> TransformResult:
+def transform(source: Union[str, bytes], filename: str = "<string>", *, show: str = _SHOW_ORIGINAL) -> TransformResult:
     """Run the whole transformation pipeline and return a :class:`TransformResult` (with a code object).
 
     ``show``:
@@ -482,7 +482,7 @@ def transform(source: Union[str, bytes], filename: str = "<string>", *, show: st
       in linecache under the pseudo file name ``"<file> <syntax import module>"``, so tracebacks
       show the modified code.
     """
-    if show not in (SHOW_ORIGINAL, SHOW_MODIFIED):
+    if show not in (_SHOW_ORIGINAL, _SHOW_MODIFIED):
         raise ValueError("show must be 'original' or 'modified'")
     source = _decode(source)
     if not _is_real_file(filename):
@@ -502,7 +502,7 @@ def transform(source: Union[str, bytes], filename: str = "<string>", *, show: st
     try:
         new_text, line_map = call_text_editor(mod, text, text, context, filename)
         new_lines = _lines(new_text)
-        if show == SHOW_ORIGINAL:
+        if show == _SHOW_ORIGINAL:
             display = filename
         else:
             display = modified_filename(filename, directive.module_name)
@@ -511,19 +511,19 @@ def transform(source: Union[str, bytes], filename: str = "<string>", *, show: st
         try:
             tree = ast.parse(new_text, display)
         except SyntaxError as exc:
-            if show == SHOW_ORIGINAL:
+            if show == _SHOW_ORIGINAL:
                 raise remap_syntax_error(exc, line_map, new_lines, src_lines, filename) from None
             raise
 
         try:
             tree = call_ast_editor(mod, tree, line_map, context)
         except SyntaxError as exc:
-            if show == SHOW_ORIGINAL and exc.lineno:
+            if show == _SHOW_ORIGINAL and exc.lineno:
                 raise remap_syntax_error(exc, line_map, new_lines, src_lines, filename) from None
             _fix_editor_syntax_error(exc, display, new_lines)
             raise
         ast.fix_missing_locations(tree)
-        if show == SHOW_ORIGINAL:
+        if show == _SHOW_ORIGINAL:
             remap_tree(tree, line_map, new_lines, src_lines)
     finally:
         _current.reset(token)
@@ -532,13 +532,13 @@ def transform(source: Union[str, bytes], filename: str = "<string>", *, show: st
         code = compile(tree, display, "exec", dont_inherit=True)
     except SyntaxError as exc:
         if exc.lineno and not exc.text:
-            exc.text = _line_at(src_lines if show == SHOW_ORIGINAL else new_lines, exc.lineno)
+            exc.text = _line_at(src_lines if show == _SHOW_ORIGINAL else new_lines, exc.lineno)
         raise
     return TransformResult(filename, display, source, text, new_text, line_map, tree, code,
                            directive, mod, show)
 
 
-def compile_source(source: Union[str, bytes], filename: str = "<string>", *, show: str = SHOW_ORIGINAL) -> types.CodeType:
+def compile_source(source: Union[str, bytes], filename: str = "<string>", *, show: str = _SHOW_ORIGINAL) -> types.CodeType:
     """Transform and compile; return only the code object."""
     return transform(source, filename, show=show).code
 
@@ -580,14 +580,14 @@ def exec_transformed(result: TransformResult, *, module_name: str = "__main__",
     return ns
 
 
-def run_source(source: Union[str, bytes], filename: str = "<string>", *, show: str = SHOW_ORIGINAL,
+def run_source(source: Union[str, bytes], filename: str = "<string>", *, show: str = _SHOW_ORIGINAL,
                module_name: str = "__main__", init_globals: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Transform and execute a piece of source code; return the module namespace."""
     return exec_transformed(transform(source, filename, show=show), module_name=module_name,
                             init_globals=init_globals)
 
 
-def run_file(path: str, *, show: str = SHOW_ORIGINAL, module_name: str = "__main__",
+def run_file(path: str, *, show: str = _SHOW_ORIGINAL, module_name: str = "__main__",
              argv: Optional[List[str]] = None, init_globals: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Read and execute a file (with or without a ``syntax import``); return the module namespace.
 
