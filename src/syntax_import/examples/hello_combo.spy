@@ -1,0 +1,10 @@
+"""Example: using |> and unless together through a composite module."""
+syntax import syntax_import.examples.combo
+
+items = [3, 1, 2]
+
+unless items
+        |> len:
+    print("the list is empty")
+else:
+    print("max:", items |> max)

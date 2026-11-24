@@ -1,0 +1,10 @@
+"""A .spy module that can be imported through the import hook."""
+syntax import syntax_import.examples.combo
+
+def safe_div(a, b):
+    unless b:
+        return None
+    return a / b
+
+def mean(xs):
+    return safe_div(xs |> sum, xs |> len)

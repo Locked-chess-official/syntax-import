@@ -1,0 +1,5 @@
+# Example: import another .spy module from a .spy file (syntax-import installs the import hook)
+import mathutils
+
+print(mathutils.mean([1, 2, 3, 4]))
+print(mathutils.safe_div(1, 0))

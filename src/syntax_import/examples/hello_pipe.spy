@@ -1,0 +1,12 @@
+# Example: the pipe operator |>
+syntax import syntax_import.examples.pipe
+
+words = "the quick brown fox jumps over the lazy dog".split()
+
+result = words
+    |> dict.fromkeys  # de-duplicate, keeping order
+    |> sorted(_, key=len)
+    |> " ".join
+
+print(result)
+print(range(5) |> sum |> str)

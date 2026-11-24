@@ -1,0 +1,13 @@
+# Example: runtime tracebacks point at the real lines of the original file
+syntax import syntax_import.examples.pipe
+
+def boom(xs):
+    return xs[10]          # IndexError
+
+data = [1, 2, 3]
+total = data
+    |> sorted
+    |> list
+
+print("total =", total)
+data |> boom
