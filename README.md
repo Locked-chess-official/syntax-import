@@ -165,6 +165,7 @@ syntax-import file.spy [args...]          # sys.argv = ['file.spy', args...], __
 syntax-import --show-modified file.spy
 syntax-import --dump file.spy             # print transformed code with "new line -> original line"; do not run
 syntax-import --ext .xpy file.xpy         # extension recognized by the import hook (default .spy)
+syntax-import --no-color file.spy         # disable color in tracebacks
 ```
 
 The CLI adds the script's directory to `sys.path` and installs the import hook, so a script can

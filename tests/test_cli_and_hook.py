@@ -39,7 +39,7 @@ class CliTests(unittest.TestCase):
 
     def test_error_traceback_shows_original_lines(self):
         path = os.path.join(EXAMPLES, "error_demo.spy")
-        r = run_cli(path)
+        r = run_cli("--no-color", path)
         self.assertEqual(r.returncode, 1)
         self.assertIn('error_demo.spy", line 13', r.stderr)
         self.assertIn("data |> boom", r.stderr)
@@ -47,7 +47,7 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("core.py", r.stderr)
 
     def test_show_modified(self):
-        r = run_cli("--show-modified", os.path.join(EXAMPLES, "error_demo.spy"))
+        r = run_cli("--no-color", "--show-modified", os.path.join(EXAMPLES, "error_demo.spy"))
         self.assertIn("<syntax import syntax_import.examples.pipe>", r.stderr)
         self.assertIn("data | __pipe__ | boom", r.stderr)
 
@@ -61,7 +61,7 @@ class CliTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".spy", delete=False, encoding="utf-8") as f:
             f.write("x = 1\nsyntax import syntax_import.examples.unless\n")
         try:
-            r = run_cli(f.name)
+            r = run_cli("--no-color", f.name)
         finally:
             os.unlink(f.name)
         self.assertEqual(r.returncode, 1)

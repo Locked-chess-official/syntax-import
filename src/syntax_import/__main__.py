@@ -12,12 +12,15 @@ _INTERNAL_FILES = {os.path.abspath(getattr(m, "__file__", "") or "") for m in (c
 _INTERNAL_FILES.add(os.path.abspath(__file__))
 
 
-def _print_exception(exc: BaseException) -> None:
+def _print_exception(exc: BaseException, colorize=True) -> None:
     tb = exc.__traceback__
     # drop the leading frames that belong to syntax_import itself so the traceback starts at the user's script
     while tb is not None and os.path.abspath(tb.tb_frame.f_code.co_filename) in _INTERNAL_FILES:
         tb = tb.tb_next
-    traceback.print_exception(type(exc), exc, tb)
+    colorize_kwargs = {}
+    if sys.version_info >= (3, 13):
+        colorize_kwargs["colorize"] = colorize
+    traceback.print_exception(type(exc), exc, tb, **colorize_kwargs)
 
 
 def main(argv=None) -> int:
@@ -32,6 +35,7 @@ def main(argv=None) -> int:
     parser.add_argument("--ext", action="append", default=None,
                         help="file extension recognized by the import hook (repeatable, default .spy)")
     parser.add_argument("--no-import-hook", action="store_true", help="do not install the import hook")
+    parser.add_argument("--no-color", action="store_true", help="print tracebacks without ANSI color codes")
     parser.add_argument("file", help="file to run")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the script")
     ns = parser.parse_args(argv)
@@ -60,7 +64,10 @@ def main(argv=None) -> int:
             if hasattr(exc, "end_lineno"):
                 plain.end_lineno, plain.end_offset = exc.end_lineno, exc.end_offset
             exc = plain
-        traceback.print_exception(type(exc), exc, None)
+        colorize_kwargs = {}
+        if sys.version_info >= (3, 13):
+            colorize_kwargs["colorize"] = not ns.no_color
+        traceback.print_exception(type(exc), exc, None, **colorize_kwargs)
         return 1
     except SyntaxModuleError as exc:
         print("SyntaxModuleError: %s" % exc, file=sys.stderr)
@@ -78,7 +85,7 @@ def main(argv=None) -> int:
     except SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001  print the traceback and exit with 1, like python
-        _print_exception(exc)
+        _print_exception(exc, colorize=not ns.no_color)
         return 1
     return 0
 
