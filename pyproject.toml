@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "syntax-import"
@@ -29,15 +29,28 @@ classifiers = [
 ]
 dependencies = []
 
+urls = { Repository = "https://github.com/Locked-chess-official/syntax-import" }
+
 [project.scripts]
 syntax-import = "syntax_import.__main__:main"
 
-[tool.setuptools]
-package-dir = { "" = "src" }
-include-package-data = true
+[tool.hatch.build]
+packages = ["src/syntax_import"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel]
+include = [
+    "src/syntax_import/**/*.py",
+    "src/syntax_import/examples/*.spy",
+]
 
-[tool.setuptools.package-data]
-"syntax_import.examples" = ["*.spy"]
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/**/*.py",
+    "src/syntax_import/examples/*.spy",
+    "tests/**/*.py",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "MANIFEST.in",
+    ".gitignore",
+]
