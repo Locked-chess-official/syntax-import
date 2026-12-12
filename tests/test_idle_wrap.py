@@ -2,7 +2,7 @@
 
 import unittest
 
-from .helpers import TempModulesMixin
+from .helpers import TempModulesMixin, offscreen
 
 PIPE_SRC = "syntax import syntax_import.examples.pipe\nx = [3, 1, 2]\ny = x |> sorted\n"
 UNLESS_BAD = "syntax import syntax_import.examples.unless\nunless x\n"
@@ -17,7 +17,7 @@ class GuiWrapTest(TempModulesMixin):
             self.root = tk.Tk()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
-        self.root.geometry("1200x800-3000-3000")
+        self.root.geometry(offscreen("1200x800"))
         from syntax_import.idle.app import IdleApp, auto_wrap
         self.auto_wrap = auto_wrap
         self.app = IdleApp(self.root)
@@ -37,7 +37,7 @@ class GuiWrapTest(TempModulesMixin):
         self.root.update_idletasks()
 
     def resize(self, geometry):
-        self.root.geometry(geometry + "-3000-3000")
+        self.root.geometry(offscreen(geometry))
         self.root.update()
         self.root.update_idletasks()
 
@@ -81,20 +81,32 @@ class GuiWrapTest(TempModulesMixin):
 
     def test_long_descriptions_wrap_to_several_lines_when_narrow(self):
         app = self.app
+        # A text that is much longer than any width used here, so that it needs more lines when the
+        # window is narrow whatever the platform's font is (on macOS the real descriptions need two
+        # lines at 717 px and at 1300 px alike, which made "taller when narrow" depend on the font).
+        long_text = " ".join("word%02d" % i for i in range(60))
         for tab, label in ((app.syspath_tab, app.syspath_info), (app.argv_tab, app.argv_info)):
-            self.resize("1300x700")
+            original = label.cget("text")
+            label.configure(text=long_text)
+            try:
+                self.resize("1300x700")
+                self.show(tab)
+                wide_height = label.winfo_height()
+                self.resize("717x700")
+                self.show(tab)
+                with self.subTest(label=str(label)):
+                    self.assertGreater(label.winfo_height(), wide_height)
+                    self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight())
+                    self.assertLessEqual(label.winfo_rootx() + label.winfo_width(),
+                                         self.root.winfo_rootx() + self.root.winfo_width())
+            finally:
+                label.configure(text=original)
+        # the real descriptions are never clipped at the narrowest size either
+        self.resize("717x700")
+        for tab, label in ((app.syspath_tab, app.syspath_info), (app.argv_tab, app.argv_info)):
             self.show(tab)
-            wide_height = label.winfo_height()
-            self.resize("717x700")
-            self.show(tab)
-            with self.subTest(label=str(label)):
-                self.assertGreater(label.winfo_height(), wide_height)
-                line = label.winfo_reqheight()
-                self.assertGreaterEqual(label.winfo_height(), 2 * (line // 3))
-                # the label shows all of its text: it is as tall as it asks to be (not clipped)
+            with self.subTest(label=str(label), text="real description"):
                 self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight())
-                self.assertLessEqual(label.winfo_rootx() + label.winfo_width(),
-                                     self.root.winfo_rootx() + self.root.winfo_width())
 
     def test_hidden_tab_is_updated_when_it_is_shown_again(self):
         app = self.app
@@ -152,7 +164,7 @@ class GuiWrapTest(TempModulesMixin):
 
     def test_auto_wrap_helper_on_a_plain_label(self):
         top = self.tk.Toplevel(self.root)
-        top.geometry("400x200-3000-3000")
+        top.geometry(offscreen("400x200"))
         label = self.tk.ttk.Label(top, text="word " * 60) if hasattr(self.tk, "ttk") else None
         if label is None:
             from tkinter import ttk
@@ -162,7 +174,7 @@ class GuiWrapTest(TempModulesMixin):
         top.update()
         self.assertEqual(self.wraplength(label), label.winfo_width() - 6)
         narrow_height = label.winfo_height()
-        top.geometry("800x200-3000-3000")
+        top.geometry(offscreen("800x200"))
         top.update()
         self.assertEqual(self.wraplength(label), label.winfo_width() - 6)
         self.assertLess(label.winfo_height(), narrow_height)

@@ -12,7 +12,7 @@ from syntax_import.examples import combo, pipe, unless
 from syntax_import.idle import model
 
 from . import _bootstrap
-from .helpers import TempModulesMixin
+from .helpers import TempModulesMixin, offscreen
 
 def ast_of(source, filename="p.spy", extra_paths=(), include_attributes=False):
     """Step 2 on a freshly computed step 1 (run_ast_stage takes a ToPythonResult)."""
@@ -494,7 +494,7 @@ class GuiClearCacheTest(TempModulesMixin):
             self.root = tk.Tk()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
-        self.root.geometry("-3000-3000")
+        self.root.geometry(offscreen())
         from syntax_import.idle.app import IdleApp
         self.app = IdleApp(self.root)
 
@@ -608,7 +608,7 @@ class GuiInteractionTest(TempModulesMixin):
             self.root = tk.Tk()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
-        self.root.geometry("-3000-3000")
+        self.root.geometry(offscreen())
         from syntax_import.idle.app import IdleApp
         self.app = IdleApp(self.root)
 
@@ -735,7 +735,7 @@ class GuiOutputCopyTest(TempModulesMixin):
             self.root = tk.Tk()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
-        self.root.geometry("1200x800-3000-3000")
+        self.root.geometry(offscreen("1200x800"))
         from syntax_import.idle.app import IdleApp
         self.app = IdleApp(self.root)
 
@@ -970,7 +970,7 @@ class GuiTeardownTest(TempModulesMixin):
             root = tk.Tk()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
-        root.geometry("-3000-3000")
+        root.geometry(offscreen())
         from syntax_import.idle.app import IdleApp
         return tk, root, IdleApp(root)
 

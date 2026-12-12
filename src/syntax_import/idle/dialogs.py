@@ -151,6 +151,11 @@ class FindDialog:
         top.bind("<Shift-F3>", lambda e: (app.find(backwards=True), "break")[1])
         top.bind("<Control-f>", lambda e: (self.find_entry.focus_set(), "break")[1])
         top.bind("<Control-h>", lambda e: (self.replace_entry.focus_set(), "break")[1])
+        if getattr(app, "aqua", False):   # macOS: Command+F; Option+Command+F is Replace (Cmd+H hides the app)
+            top.bind("<Command-f>", lambda e: (self.find_entry.focus_set(), "break")[1])
+            top.bind("<Option-Command-f>", lambda e: (self.replace_entry.focus_set(), "break")[1])
+            top.bind("<Command-g>", lambda e: (app.find(backwards=False), "break")[1])
+            top.bind("<Command-G>", lambda e: (app.find(backwards=True), "break")[1])
         top.protocol("WM_DELETE_WINDOW", self.close)
 
     # ---- values

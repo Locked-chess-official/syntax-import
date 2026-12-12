@@ -6,6 +6,7 @@ the current ``sys.argv[1:]``, right: "Add sys.path folder..." above "Add sys.arg
 notebook with the panes "1. To Python", "2. AST", "3. Output", "sys.path" and "sys.argv", plus a
 separate plain-red "Error" pane for failed transformations (it has no colorizer and never parses
 its text). Find / Replace (Ctrl+F, F3, Shift+F3, Ctrl+H) searches the pane that was clicked last.
+On macOS the shortcuts use Command instead of Ctrl (Option+Command+F replaces).
 The lower display panes are read-only but copyable (see :func:`make_readonly_copyable`).
 All non-GUI work is done by :mod:`syntax_import.idle.model`.
 """
@@ -110,13 +111,36 @@ _CTRL_ALLOWED = {"c", "a", "C", "A", "Insert"}   # copy / select all (upper case
 _CTRL_NAV = {"Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next"}
 
 
-def readonly_key_allowed(keysym: str, state: int) -> bool:
+_CMD_ALLOWED = {"c", "a", "C", "A"}   # macOS: Command+C / Command+A
+
+
+def is_aqua(widget) -> bool:
+    """True when Tk draws with macOS's native toolkit (Aqua): there the Command key is the usual
+    shortcut modifier, as Ctrl is on Windows and X11."""
+    try:
+        return str(widget.tk.call("tk", "windowingsystem")) == "aqua"
+    except tk.TclError:
+        return False
+
+
+def readonly_key_allowed(keysym: str, state: int, aqua: bool = False) -> bool:
     """Whether a key press may reach a read-only-but-copyable Text widget.
 
     Navigation and selection keys are allowed, Ctrl+C / Ctrl+Insert (copy) and Ctrl+A (select all)
-    too; everything that would insert, delete, cut, paste or undo is blocked."""
+    too (Command+C / Command+A on macOS); everything that would insert, delete, cut, paste or undo
+    is blocked.
+
+    The event state's modifier bits differ: on X11 / Windows Mod1 (0x8) is Alt; on macOS (``aqua``)
+    Mod1 is the Command key and Mod2 (0x10) is Option."""
     ctrl = bool(state & 0x4)
-    alt = bool(state & (0x8 | 0x20000))
+    if aqua:
+        command = bool(state & 0x8)
+        alt = bool(state & 0x10)
+        if command:
+            return keysym in _CMD_ALLOWED or keysym in _CTRL_NAV
+    else:
+        command = False
+        alt = bool(state & (0x8 | 0x20000))
     if ctrl:
         return keysym in _CTRL_ALLOWED or keysym in _CTRL_NAV
     if alt:
@@ -133,9 +157,10 @@ def make_readonly_copyable(text: tk.Text) -> tk.Text:
     The widget keeps state "normal" (a "disabled" widget cannot take focus or move the cursor with
     the keyboard); edits are blocked at the event level instead."""
     text.configure(state="normal", undo=False, takefocus=1)
+    aqua = is_aqua(text)
 
     def on_key(event):
-        return None if readonly_key_allowed(event.keysym, event.state) else "break"
+        return None if readonly_key_allowed(event.keysym, event.state, aqua) else "break"
 
     text.bind("<Key>", on_key)
 
@@ -146,9 +171,16 @@ def make_readonly_copyable(text: tk.Text) -> tk.Text:
 
     text.bind("<Control-a>", on_select_all)
     text.bind("<Control-A>", on_select_all)
-    for seq in ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<PasteSelection>>", "<Control-v>", "<Control-V>",
+    if aqua:
+        text.bind("<Command-a>", on_select_all)
+        text.bind("<Command-A>", on_select_all)
+    blocked = ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<PasteSelection>>", "<Control-v>", "<Control-V>",
                 "<Control-x>", "<Control-X>", "<Shift-Insert>", "<Shift-Delete>", "<Control-z>", "<Control-Z>",
-                "<Control-y>", "<Button-2>"):
+                "<Control-y>", "<Button-2>")
+    if aqua:
+        blocked += ("<Command-v>", "<Command-V>", "<Command-x>", "<Command-X>", "<Command-z>", "<Command-Z>",
+                    "<Command-y>", "<Command-Y>")
+    for seq in blocked:
         text.bind(seq, lambda e: "break")
 
     menu = tk.Menu(text, tearoff=0)
@@ -223,6 +255,7 @@ class IdleApp:
 
     def __init__(self, root: tk.Tk, path: Optional[str] = None):
         self.root = root
+        self.aqua = is_aqua(root)       # macOS: Command replaces Ctrl in the shortcuts
         self.path: Optional[str] = None
         self.sys_path = model.SysPathEntries()
         self.proc: Optional[subprocess.Popen] = None
@@ -332,13 +365,20 @@ class IdleApp:
         self.cursor_var.set("Ln %s, Col %s" % (line, col))
 
     # ------------------------------------------------------------------ construction
+    def _accel(self, text: str, mac: Optional[str] = None) -> str:
+        """Accelerator text for a menu entry: Ctrl is shown as Command on macOS (``mac`` overrides the
+        text there; Cmd+H hides the application on macOS, so Replace uses Option+Command+F)."""
+        if not self.aqua:
+            return text
+        return (mac or text).replace("Ctrl", "Command")
+
     def _build_menu(self):
         menubar = tk.Menu(self.root)
         m = tk.Menu(menubar, tearoff=0)
-        m.add_command(label="New", accelerator="Ctrl+N", command=self.new_file)
-        m.add_command(label="Open...", accelerator="Ctrl+O", command=self.open_file)
-        m.add_command(label="Save", accelerator="Ctrl+S", command=self.save)
-        m.add_command(label="Save As...", accelerator="Ctrl+Shift+S", command=self.save_as)
+        m.add_command(label="New", accelerator=self._accel("Ctrl+N"), command=self.new_file)
+        m.add_command(label="Open...", accelerator=self._accel("Ctrl+O"), command=self.open_file)
+        m.add_command(label="Save", accelerator=self._accel("Ctrl+S"), command=self.save)
+        m.add_command(label="Save As...", accelerator=self._accel("Ctrl+Shift+S"), command=self.save_as)
         m.add_separator()
         m.add_command(label="Exit", command=self.close)
         menubar.add_cascade(label="File", menu=m)
@@ -351,11 +391,11 @@ class IdleApp:
         r.add_command(label="Clear cache", accelerator="F9", command=self.clear_cache)
         menubar.add_cascade(label="Run", menu=r)
         e = tk.Menu(menubar, tearoff=0)
-        e.add_command(label="Find...", accelerator="Ctrl+F", command=lambda: self.open_find())
-        e.add_command(label="Find next", accelerator="F3", command=lambda: self.find(backwards=False, open_if_empty=True))
-        e.add_command(label="Find previous", accelerator="Shift+F3",
+        e.add_command(label="Find...", accelerator=self._accel("Ctrl+F"), command=lambda: self.open_find())
+        e.add_command(label="Find next", accelerator=self._accel("F3", "Ctrl+G"), command=lambda: self.find(backwards=False, open_if_empty=True))
+        e.add_command(label="Find previous", accelerator=self._accel("Shift+F3", "Ctrl+Shift+G"),
                       command=lambda: self.find(backwards=True, open_if_empty=True))
-        e.add_command(label="Replace...", accelerator="Ctrl+H", command=lambda: self.open_find(replace=True))
+        e.add_command(label="Replace...", accelerator=self._accel("Ctrl+H", "Option+Ctrl+F"), command=lambda: self.open_find(replace=True))
         menubar.add_cascade(label="Edit", menu=e)
         o = tk.Menu(menubar, tearoff=0)
         o.add_command(label="Add sys.path folder...", command=self.add_sys_path)
@@ -518,6 +558,9 @@ class IdleApp:
         out.bind("<<Copy>>", self._copy_output)
         for seq in ("<Control-c>", "<Control-C>", "<Control-Shift-C>", "<Control-Insert>"):
             out.bind(seq, self._copy_output)
+        if self.aqua:
+            for seq in ("<Command-c>", "<Command-C>"):
+                out.bind(seq, self._copy_output)
         menu = out._readonly_menu
         menu.add_command(label="Copy all output", command=self.copy_all_output)
 
@@ -674,6 +717,15 @@ class IdleApp:
         r.bind("<Control-o>", lambda e: (self.open_file(), "break")[1])
         r.bind("<Control-s>", lambda e: self.save())
         r.bind("<Control-S>", lambda e: self.save_as())
+        if self.aqua:
+            # macOS: the same shortcuts with the Command key (Cmd+H hides the app: Replace is
+            # Option+Command+F, as in IDLE; Cmd+G / Cmd+Shift+G find next / previous)
+            r.bind("<Command-n>", lambda e: self.new_file())
+            r.bind("<Command-o>", lambda e: (self.open_file(), "break")[1])
+            r.bind("<Command-s>", lambda e: self.save())
+            r.bind("<Command-S>", lambda e: self.save_as())
+            for seq, handler in self._mac_search_keys():
+                r.bind(seq, handler)
         r.bind("<F5>", lambda e: self.step_run())
         r.bind("<F6>", lambda e: self.step_to_python())
         r.bind("<F7>", lambda e: self.step_ast())
@@ -1225,12 +1277,21 @@ class IdleApp:
                                  ("<Control-h>", self._on_ctrl_h), ("<Control-H>", self._on_ctrl_h),
                                  ("<F3>", self._on_f3), ("<Shift-F3>", self._on_shift_f3)):
                 widget.bind(seq, handler)
+            if self.aqua:
+                for seq, handler in self._mac_search_keys():
+                    widget.bind(seq, handler)
             if supported:
                 for tag, color in FIND_COLORS.items():
                     widget.tag_configure(tag, background=color)
                     widget.tag_raise(tag)
                 widget.tag_raise("sel")
         self._search_widget = self.text
+
+    def _mac_search_keys(self):
+        """(sequence, handler) pairs of the macOS search shortcuts."""
+        return (("<Command-f>", self._on_ctrl_f), ("<Command-F>", self._on_ctrl_f),
+                ("<Option-Command-f>", self._on_ctrl_h), ("<Option-Command-F>", self._on_ctrl_h),
+                ("<Command-g>", self._on_f3), ("<Command-G>", self._on_shift_f3))
 
     def _remember_search_pane(self, widget) -> None:
         if widget in self._search_panes and widget is not self._search_widget:

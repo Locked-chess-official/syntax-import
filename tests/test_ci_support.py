@@ -138,7 +138,7 @@ class DriverTest(unittest.TestCase):
         code, out = self.run_driver(self.SUITE, ["--idle-timeout", "4"])
         self.assertEqual(code, 1, out)                       # the hung test fails again on its rerun
         self.assertIn("killing the process tree", out)
-        self.assertIn("Hung tests", out)
+        self.assertIn("Hung or crashed tests", out)
         self.assertIn("toy/test_toy.py::T::test_b_hangs", out)
         self.assertIn("toy/test_toy.py::T::test_c_ok PASSED", out)   # ran in the "remaining" process
         self.assertIn("test_d_flaky", out)
@@ -158,6 +158,41 @@ class DriverTest(unittest.TestCase):
         # a run that stopped before its result line still reports the test that was running
         res = driver.Result(1, [nodeid], None)
         self.assertEqual(res.inflight, nodeid)
+
+    def test_crash_line_names_the_running_test(self):
+        driver = load_driver()
+        nodeid = "tests/test_x.py::T::test_update"
+        lines = ["tests/test_x.py::T::test_before PASSED [ 50%]",
+                 nodeid + " Fatal Python error: Bus error", "", "Thread 0x01 (most recent call first):"]
+        res = driver.Result(-10, lines, None)
+        self.assertEqual(res.inflight, nodeid)
+        self.assertEqual(res.fatal, "Bus error")
+        self.assertIn("Bus error", res.why_ended)
+        self.assertEqual(res.statuses, {"tests/test_x.py::T::test_before": "PASSED"})
+
+    def test_crashing_process_is_survived(self):
+        suite = textwrap.dedent('''
+            import os, unittest
+
+            class T(unittest.TestCase):
+                def test_a_ok(self):
+                    pass
+
+                def test_b_crashes_once(self):
+                    marker = os.environ["TOY_MARKER"]
+                    if not os.path.exists(marker):
+                        open(marker, "w").close()
+                        os.abort()
+
+                def test_c_ok(self):
+                    pass
+        ''')
+        code, out = self.run_driver(suite)
+        self.assertEqual(code, 0, out)                      # passed on its rerun
+        self.assertIn("Fatal Python error", out)
+        self.assertIn("toy/test_toy.py::T::test_c_ok PASSED", out)   # not lost with the crashed process
+        self.assertIn("Flaky", out)
+        self.assertIn("test_b_crashes_once", out)
 
     def test_flaky_test_passes_on_rerun(self):
         suite = self.SUITE.replace("time.sleep(120)", "pass")

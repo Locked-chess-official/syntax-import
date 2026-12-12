@@ -7,7 +7,7 @@ import unittest
 
 from syntax_import.idle import client, model
 
-from .helpers import TempModulesMixin
+from .helpers import TempModulesMixin, offscreen
 
 ASTFAIL = '''
 import ast
@@ -133,7 +133,7 @@ class GuiStep2FailureTest(TempModulesMixin):
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         # Mapped but far off-screen (not withdrawn): the panes get a real size, like in GuiInteractionTest.
-        self.root.geometry("-3000-3000")
+        self.root.geometry(offscreen())
         from syntax_import.idle.app import IdleApp
         self.app = IdleApp(self.root)
         self.write("astfail.py", ASTFAIL)

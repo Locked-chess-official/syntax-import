@@ -7,7 +7,7 @@ import unittest
 
 from syntax_import.idle import model, search
 
-from .helpers import TempModulesMixin
+from .helpers import TempModulesMixin, offscreen
 
 PIPE_SRC = "syntax import syntax_import.examples.pipe\nx = [3, 1, 2]\ny = x\n    |> sorted\n    |> list\nz = y |> len\n"
 
@@ -124,7 +124,7 @@ class GuiAppCase(TempModulesMixin):
             self.root = tk.Tk()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
-        self.root.geometry("1200x800-3000-3000")
+        self.root.geometry(offscreen("1200x800"))
         from syntax_import.idle import app as app_module
         self.app_module = app_module
         self.app = app_module.IdleApp(self.root)

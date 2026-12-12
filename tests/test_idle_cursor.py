@@ -2,7 +2,7 @@
 
 import unittest
 
-from .helpers import TempModulesMixin
+from .helpers import TempModulesMixin, offscreen
 
 SRC = "alpha beta\ngamma delta\nsecond line\nlast\n"
 
@@ -31,7 +31,7 @@ class GuiCursorIndicatorTest(TempModulesMixin):
         super().tearDown()
 
     def resize(self, geometry):
-        self.root.geometry(geometry + "-3000-3000")
+        self.root.geometry(offscreen(geometry))
         self.root.update()
         self.root.update_idletasks()
 

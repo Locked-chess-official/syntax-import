@@ -13,7 +13,9 @@ as "SUBFAILED" while its test counts as passed, and the plugin does not rerun it
 
 Hangs. Every pytest run is watched: if it prints nothing for --idle-timeout seconds, the whole
 process tree is killed and the test that was running (the last "path::test" line without a result,
-pytest runs with -v) is reported as hung. A hung test is rerun alone, once; the tests that had not
+pytest runs with -v) is reported as hung. The same goes for a process that crashes (Tk on macOS has been seen to
+die with "Bus error" / "Aborted" inside update()): the test named on the "Fatal Python error" line is the
+crashed one. A hung or crashed test is rerun alone, once; the tests that had not
 run yet are run in a new process, so one hang does not hide the rest. pytest-timeout (when
 installed) fires first with --timeout-method=thread: it dumps the stacks of all threads and kills
 the process even if the main thread is blocked inside Tk (the "signal" method cannot interrupt
@@ -39,7 +41,10 @@ SKIP_LINE = re.compile(r"^SKIPPED \[\d+\] .*$")
 RESULT_LINE = re.compile(r"^=+ (.*\b(?:passed|failed|error|errors|skipped|deselected|no tests ran).* in [\d.]+s.*?) =+$")
 STATUS_LINE = re.compile(r"^(\S+\.py::\S+) (PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b")
 SUBFAIL_LINE = re.compile(r"^(\S+\.py::\S+) SUBFAIL")
-START_LINE = re.compile(r"^(\S+\.py::\S+)\s*$")
+# a test that has started: the id alone on its line, or followed by text that is not a result, e.g. the
+# "Fatal Python error: Bus error" that faulthandler prints on the same line when the process crashes
+START_LINE = re.compile(r"^(\S+\.py::\S+)(?:\s+(?!(?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS|SUBFAIL)\b).*)?$")
+FATAL_LINE = re.compile(r"Fatal Python error: (.+?)\s*$")
 COLLECTED_ID = re.compile(r"^(\S+\.py::\S+)$")
 GITHUB = bool(os.environ.get("GITHUB_ACTIONS"))
 BT = chr(96)
@@ -53,6 +58,7 @@ class Result:
         self.statuses = {}              # test id -> last status of the test itself
         self.failed = []                # test ids that failed (any of the ways pytest shows it)
         self.inflight = None            # test that was running when the process ended abnormally
+        self.fatal = None               # "Bus error", "Aborted", ...: Python's faulthandler report
         current = None
         finished = False                # the pytest result line was printed: the run ended normally
         for line in lines:
@@ -63,6 +69,9 @@ class Result:
                 continue
             if finished:
                 continue
+            m = FATAL_LINE.search(s)
+            if m and self.fatal is None:
+                self.fatal = m.group(1)
             m = STATUS_LINE.match(s)
             if m:
                 self.statuses[m.group(1)] = m.group(2)
@@ -87,6 +96,15 @@ class Result:
     def _fail(self, test_id):
         if test_id not in self.failed:
             self.failed.append(test_id)
+
+    @property
+    def why_ended(self):
+        """Why the test that was running when the process ended did not finish."""
+        if self.killed:
+            return self.killed
+        if self.fatal:
+            return "the process crashed (Fatal Python error: %s)" % self.fatal
+        return "the process ended while the test was running"
 
     @property
     def result_line(self):
@@ -201,15 +219,15 @@ def main(argv=None):
     if first.rc == 5:
         summary.append("**No tests were collected.**")
         print("::error title=%s::no tests were collected" % args.label)
-    elif first.rc != 0 or first.inflight or first.killed:
+    elif first.rc != 0 or first.inflight or first.killed or first.fatal:
         failed = list(first.failed)
         done = dict(first.statuses)
         res = first
         if res.inflight:
-            hung.append((res.inflight, res.killed or "the process ended while the test was running"))
+            hung.append((res.inflight, res.why_ended))
         # a hang or crash ended the run early: run the tests that never started in new processes
         guard = 0
-        while (res.inflight or res.killed) and guard < 6:
+        while (res.inflight or res.killed or res.fatal) and guard < 30:
             guard += 1
             ids = collect_ids(options, args.tests)
             if not ids:
@@ -224,12 +242,12 @@ def main(argv=None):
                 if i not in failed:
                     failed.append(i)
             if res.inflight:
-                hung.append((res.inflight, res.killed or "the process ended while the test was running"))
+                hung.append((res.inflight, res.why_ended))
         if hung:
-            summary += ["", "**Hung tests** (the process was killed; the test running at that moment):"]
+            summary += ["", "**Hung or crashed tests** (the process was killed or died; the test running at that moment):"]
             summary += ["- %s%s%s: %s" % (BT, i, BT, why) for i, why in hung]
             for i, why in hung:
-                print("::error title=%s: hung test::%s (%s)" % (args.label, i, why))
+                print("::error title=%s: hung or crashed test::%s (%s)" % (args.label, i, why))
         hung_ids = [h[0] for h in hung]
         to_rerun = [i for i in failed if i not in hung_ids]
         if not to_rerun and not hung_ids:
@@ -252,12 +270,12 @@ def main(argv=None):
                 again += r2.failed + ([r2.inflight] if r2.inflight else [])
                 if r2.rc and not r2.failed and not r2.inflight:
                     again += to_rerun             # the rerun itself broke: count them all as failed
-            for h in hung_ids:                    # a hung test is rerun alone
-                r3 = run([h], "%s: rerun of hung test %s" % (args.label, h))
+            for h in hung_ids:                    # a hung or crashed test is rerun alone
+                r3 = run([h], "%s: rerun of hung or crashed test %s" % (args.label, h))
                 rc2 = rc2 or r3.rc
                 if r3.rc or r3.inflight or r3.killed:
                     again.append(h)
-                summary += ["", "Rerun of the hung test: **%s** (exit code %d)%s" % (
+                summary += ["", "Rerun of the hung or crashed test: **%s** (exit code %d)%s" % (
                     r3.result_line, r3.rc, ", killed: " + r3.killed if r3.killed else "")]
             again = list(dict.fromkeys(again))
             flaky = [i for i in to_rerun + hung_ids if i not in again]

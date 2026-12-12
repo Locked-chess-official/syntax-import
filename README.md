@@ -332,6 +332,11 @@ current one is selected, and the read-only panes stay read-only.
 | Ctrl+H | open the window with the focus on *Replace with* (replace works in the user source only) |
 | Enter / Shift+Enter in *Find* | next / previous match; Esc closes the window |
 
+**macOS.** The shortcuts use the Command key instead of Ctrl: Cmd+F (find), Cmd+G / Cmd+Shift+G (next /
+previous match), Option+Cmd+F (replace, because Cmd+H hides the application on macOS, as in IDLE), Cmd+N /
+Cmd+O / Cmd+S / Cmd+Shift+S (file), and Cmd+C / Cmd+A in the read-only panes (copy, select all). The Ctrl
+variants keep working. F3 / Shift+F3 are the same everywhere.
+
 Modes: *Plain text*; *Wildcard* (`*` any characters within a line, `?` one character); *Regular
 expression* (Python `re` syntax with `MULTILINE`, so `^` and `$` match at every line; the replacement may use
 `\1` or `\g<name>`, an invalid pattern or template is reported in the window, never raised). Options: *Match

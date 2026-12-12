@@ -50,3 +50,15 @@ class TempModulesMixin(unittest.TestCase):
     def read(self, path):
         with open(path, encoding="utf-8") as f:
             return f.read()
+
+
+def offscreen(size=""):
+    """A geometry string that keeps a test window out of the way: far off-screen where that works.
+
+    macOS (Aqua) does not let a window leave the screen: it moves it back, and on a headless CI
+    runner a window parked at -3000-3000 was followed by crashes inside Tk's update ("Bus error" /
+    "Aborted") on several Python versions. There the window stays on the screen, near its top-left
+    corner (where the drag-selection tests always put theirs)."""
+    if sys.platform == "darwin":
+        return size + "+40+40"
+    return size + "-3000-3000"
