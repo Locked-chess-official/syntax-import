@@ -265,7 +265,11 @@ class OutputHelperTests(unittest.TestCase):
 
 
 class GuiSmokeTest(TempModulesMixin):
-    """Builds the window hidden (withdrawn), runs steps 1 and 2 and destroys it."""
+    """Builds the window (placed out of the way, see helpers.offscreen), runs steps 1 and 2 and destroys it.
+
+    The window is NOT withdrawn: on macOS with Tk 8.6 (Python 3.9 / 3.13) the first root.update() after
+    building the application in a withdrawn Toplevel never returned (CI: pytest-timeout dumped the stack
+    of the main thread inside "update", test_idle.py: root.update(), every time; Tk 9 was fine)."""
 
     def test_window_builds(self):
         try:
@@ -273,7 +277,7 @@ class GuiSmokeTest(TempModulesMixin):
             root = new_window()
         except Exception as exc:  # noqa: BLE001 - no tkinter / no display
             self.skipTest("Tk not available: %s" % exc)
-        root.withdraw()
+        root.geometry(offscreen("1000x700"))
         try:
             from syntax_import.idle.app import IdleApp
             path = self.write("demo.spy", PIPE_SRC)

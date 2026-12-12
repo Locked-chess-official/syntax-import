@@ -105,6 +105,21 @@ class SharedRootTests(unittest.TestCase):
                             offenders.append("%s:%d" % (name, number))
         self.assertEqual(offenders, [])
 
+    def test_tests_never_withdraw_a_window(self):
+        """A withdrawn Toplevel hung the first update() on macOS / Tk 8.6 (see GuiSmokeTest): windows are
+        placed with helpers.offscreen() instead. Only the hidden shared root (helpers.py) is withdrawn."""
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        pattern = re.compile(r"\.withdraw\(\)")
+        offenders = []
+        for name in sorted(os.listdir(here)):
+            if name.endswith(".py") and name not in ("helpers.py", "test_ci_support.py"):
+                with open(os.path.join(here, name), encoding="utf-8") as f:
+                    for number, line in enumerate(f, 1):
+                        if pattern.search(line):
+                            offenders.append("%s:%d" % (name, number))
+        self.assertEqual(offenders, [])
+
 
 class GuiSharedRootTest(unittest.TestCase):
     def test_windows_share_one_interpreter_that_outlives_them(self):
@@ -229,6 +244,61 @@ class DriverTest(unittest.TestCase):
         self.assertIn("toy/test_toy.py::T::test_c_ok PASSED", out)   # not lost with the crashed process
         self.assertIn("Flaky", out)
         self.assertIn("test_b_crashes_once", out)
+
+    def test_unfinished_test_line_is_echoed_and_awaited_test_is_named(self):
+        """With -v pytest prints a test's id before it runs, without a newline. The driver must show it at
+        once and say which test it waits for, and a killed run must still count it as the running one."""
+        import io
+        import contextlib
+        driver = load_driver()
+        code = ("import sys, time; sys.stdout.write('tests/t.py::T::test_slow '); sys.stdout.flush(); time.sleep(4)")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = driver.execute([sys.executable, "-c", code], "unit", idle=3, total=0, heartbeat=1)
+        text = out.getvalue()
+        self.assertIn("tests/t.py::T::test_slow ", text)
+        self.assertIn("still waiting for: tests/t.py::T::test_slow", text)
+        self.assertIn("killing the process tree", text)
+        self.assertEqual(res.inflight, "tests/t.py::T::test_slow")
+        self.assertTrue(res.killed)
+
+    def test_per_test_timeout_dumps_all_stacks_and_the_test_is_rerun(self):
+        have_plugin = importlib.util.find_spec("pytest_timeout") is not None
+        if not have_plugin and os.environ.get("CI"):
+            raise AssertionError("pytest-timeout is installed in CI: the per-test watchdog cannot be tested without it")
+        # Without the plugin (a local run; installing it is not required) the per-test timeout is not active,
+        # so the driver's own idle watchdog has to notice the stalled test instead.
+        suite = textwrap.dedent('''
+            import os, threading, time, unittest
+
+            class T(unittest.TestCase):
+                def test_a_ok(self):
+                    pass
+
+                def test_b_stalls_once(self):
+                    marker = os.environ["TOY_MARKER"]
+                    threading.Thread(target=time.sleep, args=(60,), daemon=True, name="helper-thread").start()
+                    if not os.path.exists(marker):
+                        open(marker, "w").close()
+                        time.sleep(120)
+
+                def test_c_ok(self):
+                    pass
+        ''')
+        if have_plugin:
+            code, out = self.run_driver(suite, ["--timeout", "6", "--idle-timeout", "100", "--heartbeat", "2"])
+        else:
+            code, out = self.run_driver(suite, ["--idle-timeout", "8", "--heartbeat", "2"])
+        self.assertEqual(code, 0, out)                              # the rerun of the stalled test passes
+        if have_plugin:
+            self.assertIn("Timeout", out)                           # pytest-timeout fired
+            self.assertIn("time.sleep(120)", out)                   # ... and showed where the test sits
+            self.assertIn("helper-thread", out)                     # ... in every thread
+        else:
+            self.assertIn("killing the process tree", out)          # the idle watchdog fired
+        self.assertIn("still waiting for: toy/test_toy.py::T::test_b_stalls_once", out)
+        self.assertIn("toy/test_toy.py::T::test_c_ok PASSED", out)  # not lost
+        self.assertIn("Flaky", out)
 
     def test_flaky_test_passes_on_rerun(self):
         suite = self.SUITE.replace("time.sleep(120)", "pass")

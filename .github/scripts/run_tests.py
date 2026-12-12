@@ -27,6 +27,7 @@ Needs Python 3.9+ and pytest only.
 """
 
 import argparse
+import codecs
 import importlib.util
 import os
 import re
@@ -129,9 +130,11 @@ def kill_tree(proc):
         pass
 
 
-def execute(cmd, label, idle, total):
-    """Run cmd, echo its output, kill the process tree when it is silent for idle seconds or runs
-    longer than total seconds. Returns a Result."""
+def execute(cmd, label, idle, total, heartbeat=30):
+    """Run cmd, echo its output as it comes (also an unfinished line: with -v pytest prints the id of a
+    test BEFORE it runs, without a newline, so a hung test would otherwise leave no trace in the log),
+    kill the process tree when it is silent for idle seconds or runs longer than total seconds, and say
+    every heartbeat seconds of silence which test it is waiting for. Returns a Result."""
     print(("\n::group::%s" % label) if GITHUB else ("\n=== %s ===" % label), flush=True)
     print("$ " + " ".join(cmd), flush=True)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
@@ -140,25 +143,49 @@ def execute(cmd, label, idle, total):
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="replace", env=env, **kwargs)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, **kwargs)
     lines = []
-    state = {"last": time.time()}
+    state = {"last": time.time(), "partial": ""}
 
     def pump():
-        for line in proc.stdout:
-            sys.stdout.write(line)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        fd = proc.stdout.fileno()
+        buf = ""
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            text = decoder.decode(chunk)
+            sys.stdout.write(text)
             sys.stdout.flush()
-            lines.append(line.rstrip("\n"))
             state["last"] = time.time()
+            buf += text
+            *done, buf = buf.split("\n")
+            lines.extend(l.rstrip("\r") for l in done)
+            state["partial"] = buf
+        buf += decoder.decode(b"", final=True)
+        if buf:
+            lines.append(buf.rstrip("\r"))       # an unfinished last line: the test that was starting
+            state["partial"] = ""
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
     started = time.time()
     killed = None
+    next_beat = heartbeat
     while proc.poll() is None:
         time.sleep(0.5)
         now = time.time()
+        silent = now - state["last"]
+        if heartbeat and silent >= next_beat:
+            waiting = state["partial"].strip() or "(no test line is open)"
+            print("\n[driver] %s: no output for %d s, still waiting for: %s" % (label, silent, waiting), flush=True)
+            next_beat += heartbeat
+        elif silent < heartbeat:
+            next_beat = heartbeat
         if idle and now - state["last"] > idle:
             killed = "no output for %d s" % idle
         elif total and now - started > total:
@@ -190,8 +217,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--label", default=os.environ.get("CI_LABEL", "tests"))
     ap.add_argument("--tests", default="tests")
-    ap.add_argument("--timeout", type=int, default=180, help="seconds per test (needs pytest-timeout; 0: off)")
-    ap.add_argument("--idle-timeout", type=int, default=300, help="kill a pytest run that prints nothing for this long")
+    ap.add_argument("--timeout", type=int, default=90, help="seconds per test (needs pytest-timeout; 0: off)")
+    ap.add_argument("--idle-timeout", type=int, default=150, help="kill a pytest run that prints nothing for this long")
+    ap.add_argument("--heartbeat", type=int, default=30, help="say which test is awaited after this many silent seconds (0: off)")
     ap.add_argument("--run-timeout", type=int, default=900, help="kill a single pytest run after this long")
     ap.add_argument("--deadline", type=int, default=1080, help="wall-clock budget of the whole driver")
     args, pytest_args = ap.parse_known_args(argv)    # everything else goes to pytest, e.g. -m gui
@@ -200,6 +228,9 @@ def main(argv=None):
     if args.timeout and importlib.util.find_spec("pytest_timeout") is not None:
         # "thread": dumps all stacks and kills the process even when the main thread is blocked in C code
         options += ["--timeout=%d" % args.timeout, "--timeout-method=thread"]
+        # pytest's own faulthandler plugin dumps the stacks of ALL threads (without killing anything) when a
+        # test runs longer than this, so the log shows where a stalled test sits well before it is killed
+        options += ["-o", "faulthandler_timeout=%d" % max(10, args.timeout // 2)]
     base = [sys.executable, "-m", "pytest"] + options
     t0 = time.time()
 
@@ -208,7 +239,7 @@ def main(argv=None):
         if left <= 5:
             print("::error title=%s::the driver's %d s deadline is used up" % (args.label, args.deadline))
             return Result(1, [], "deadline used up")
-        return execute(base + ids, label, args.idle_timeout, min(args.run_timeout, int(left)))
+        return execute(base + ids, label, args.idle_timeout, min(args.run_timeout, int(left)), args.heartbeat)
 
     first = run([args.tests], "%s: first run" % args.label)
     summary = ["## %s" % args.label, "", "First run: **%s** (exit code %d)" % (first.result_line, first.rc)]
