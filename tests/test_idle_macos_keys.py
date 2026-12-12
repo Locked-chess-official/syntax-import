@@ -6,10 +6,11 @@ Option as Mod2 (0x10). These tests run everywhere: they make the application bel
 on every platform. Only the native menu key equivalents and the real clipboard of macOS cannot be checked
 without a Mac."""
 
+import types
 import unittest
 from unittest import mock
 
-from .helpers import TempModulesMixin, offscreen
+from .helpers import TempModulesMixin, new_window, offscreen
 
 SRC = "alpha beta\nAlpha gamma\nfoobar foo\n"
 COMMAND, OPTION = 0x8, 0x10
@@ -55,7 +56,7 @@ class GuiMacShortcutsTest(TempModulesMixin):
         try:
             import tkinter as tk
             self.tk = tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         self.root.geometry(offscreen("1200x800"))
@@ -119,9 +120,18 @@ class GuiMacShortcutsTest(TempModulesMixin):
                 self.assertIsNone(app.find_dialog)
 
     def test_option_command_f_opens_replace(self):
+        # Option+Command+F is bound on the editor and every searchable pane and opens the Replace window.
+        # (Not driven with a generated <Option-Command-f> event: on a real Mac Tk does not deliver that
+        # synthetic event to the binding -- the macOS CI run had it fail on every Python version.)
         app = self.app
-        self.press(app.text, "<Option-Command-f>")
+        for widget in (app.text, app.tp_text, app.ast_texts[0], app.ast_texts[1]):
+            for seq in ("<Option-Command-f>", "<Option-Command-F>"):
+                self.assertTrue(widget.bind(seq), (str(widget), seq))
+        for seq in ("<Option-Command-f>", "<Option-Command-F>"):
+            self.assertTrue(self.root.bind(seq), seq)
+        self.assertEqual(app._on_ctrl_h(types.SimpleNamespace(widget=app.text)), "break")
         self.assertIsNotNone(app.find_dialog)
+        self.root.update()
         self.assertEqual(self.root.focus_get(), app.find_dialog.replace_entry)
         app.close_find_dialog()
 
@@ -189,7 +199,7 @@ class GuiCommandBindingsFollowThePlatformTest(TempModulesMixin):
     def test_bound_only_on_macos(self):
         try:
             import tkinter as tk
-            root = tk.Tk()
+            root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         root.geometry(offscreen("800x600"))

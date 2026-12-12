@@ -7,7 +7,7 @@ import unittest
 
 from syntax_import.idle import client, model
 
-from .helpers import TempModulesMixin, offscreen
+from .helpers import TempModulesMixin, new_window, offscreen
 
 ASTFAIL = '''
 import ast
@@ -129,7 +129,7 @@ class GuiStep2FailureTest(TempModulesMixin):
         super().setUp()
         try:
             import tkinter as tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         # Mapped but far off-screen (not withdrawn): the panes get a real size, like in GuiInteractionTest.

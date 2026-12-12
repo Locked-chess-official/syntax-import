@@ -2,7 +2,7 @@
 
 import unittest
 
-from .helpers import TempModulesMixin, offscreen
+from .helpers import TempModulesMixin, new_window, offscreen
 
 PIPE_SRC = "syntax import syntax_import.examples.pipe\nx = [3, 1, 2]\ny = x |> sorted\n"
 UNLESS_BAD = "syntax import syntax_import.examples.unless\nunless x\n"
@@ -14,7 +14,7 @@ class GuiWrapTest(TempModulesMixin):
         try:
             import tkinter as tk
             self.tk = tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         self.root.geometry(offscreen("1200x800"))
@@ -31,15 +31,29 @@ class GuiWrapTest(TempModulesMixin):
             pass
         super().tearDown()
 
+    def settle(self):
+        """Run the event loop until the geometry stops changing. A <Configure> sets a new wraplength,
+        which changes the label's height, which needs another layout pass: on macOS (Aqua) that takes
+        more than one update() (a single pass left the label at the old height)."""
+        import time
+        previous = None
+        for _ in range(40):
+            self.root.update()
+            self.root.update_idletasks()
+            state = tuple((label.winfo_width(), label.winfo_height(), self.wraplength(label))
+                          for label in self.labels().values())
+            if state == previous:
+                return
+            previous = state
+            time.sleep(0.02)
+
     def show(self, tab):
         self.app.notebook.select(tab)
-        self.root.update()
-        self.root.update_idletasks()
+        self.settle()
 
     def resize(self, geometry):
         self.root.geometry(offscreen(geometry))
-        self.root.update()
-        self.root.update_idletasks()
+        self.settle()
 
     def labels(self):
         app = self.app

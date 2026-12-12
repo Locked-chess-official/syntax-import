@@ -7,7 +7,7 @@ import unittest
 
 from syntax_import.idle import model, search
 
-from .helpers import TempModulesMixin, offscreen
+from .helpers import TempModulesMixin, new_window, offscreen, pump_events
 
 PIPE_SRC = "syntax import syntax_import.examples.pipe\nx = [3, 1, 2]\ny = x\n    |> sorted\n    |> list\nz = y |> len\n"
 
@@ -121,7 +121,7 @@ class GuiAppCase(TempModulesMixin):
         try:
             import tkinter as tk
             self.tk = tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         self.root.geometry(offscreen("1200x800"))
@@ -637,6 +637,7 @@ class GuiSearchTest(GuiAppCase):
         app, root = self.app, self.root
         errors = []
         root.tk.createcommand("bgerror", lambda *msg: errors.append(msg))
+        self.addCleanup(lambda: root.tk.call("rename", "bgerror", ""))   # the interpreter is shared
         app.set_source(self.SRC)
         app.set_search(query="a", replacement="b")
         app.open_find(replace=True)
@@ -644,13 +645,7 @@ class GuiSearchTest(GuiAppCase):
         interp = root.tk
         app.destroy()
         self.assertEqual(interp.splitlist(interp.call("after", "info")), ())
-        other = self.tk.Tk()
-        other.withdraw()
-        end = time.time() + 0.3
-        while time.time() < end:
-            other.update()
-            time.sleep(0.01)
-        other.destroy()
+        pump_events(0.3)         # a timer that outlived the window would fire now
         self.assertEqual(errors, [])
 
 

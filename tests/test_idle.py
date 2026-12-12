@@ -12,7 +12,7 @@ from syntax_import.examples import combo, pipe, unless
 from syntax_import.idle import model
 
 from . import _bootstrap
-from .helpers import TempModulesMixin, offscreen
+from .helpers import TempModulesMixin, new_window, offscreen, pump_events
 
 def ast_of(source, filename="p.spy", extra_paths=(), include_attributes=False):
     """Step 2 on a freshly computed step 1 (run_ast_stage takes a ToPythonResult)."""
@@ -270,7 +270,7 @@ class GuiSmokeTest(TempModulesMixin):
     def test_window_builds(self):
         try:
             import tkinter as tk
-            root = tk.Tk()
+            root = new_window()
         except Exception as exc:  # noqa: BLE001 - no tkinter / no display
             self.skipTest("Tk not available: %s" % exc)
         root.withdraw()
@@ -491,7 +491,7 @@ class GuiClearCacheTest(TempModulesMixin):
         super().setUp()
         try:
             import tkinter as tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         self.root.geometry(offscreen())
@@ -605,7 +605,7 @@ class GuiInteractionTest(TempModulesMixin):
         super().setUp()
         try:
             import tkinter as tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         self.root.geometry(offscreen())
@@ -732,7 +732,7 @@ class GuiOutputCopyTest(TempModulesMixin):
         try:
             import tkinter as tk
             self.tk = tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         self.root.geometry(offscreen("1200x800"))
@@ -857,7 +857,7 @@ class GuiOutputDragSelectionTest(TempModulesMixin):
         try:
             import tkinter as tk
             self.tk = tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         self.root.geometry("+40+40")
@@ -964,10 +964,14 @@ class GuiTeardownTest(TempModulesMixin):
     "after" script that fires after the widget is gone makes Tcl print
     'invalid command name "...recolorize" while executing ("after" script)'."""
 
+    def catch_background_errors(self, root, errors):
+        root.tk.createcommand("bgerror", lambda *msg: errors.append(msg))
+        self.addCleanup(lambda: root.tk.call("rename", "bgerror", ""))   # the interpreter is shared
+
     def make_app(self):
         try:
             import tkinter as tk
-            root = tk.Tk()
+            root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         root.geometry(offscreen())
@@ -975,20 +979,13 @@ class GuiTeardownTest(TempModulesMixin):
         return tk, root, IdleApp(root)
 
     def pump_other_root(self, tk, seconds=0.3):
-        # Tcl timers are served per thread: events of another interpreter run the leftovers
-        import time
-        other = tk.Tk()
-        other.withdraw()
-        end = time.time() + seconds
-        while time.time() < end:
-            other.update()
-            time.sleep(0.01)
-        other.destroy()
+        # run the event loop of the shared interpreter: a timer that outlived the window would fire now
+        pump_events(seconds)
 
     def test_destroy_cancels_pending_callbacks(self):
         tk, root, app = self.make_app()
         errors = []
-        root.tk.createcommand("bgerror", lambda *msg: errors.append(msg))   # Tcl background errors
+        self.catch_background_errors(root, errors)                          # Tcl background errors
         app.set_source(PIPE_SRC)                      # schedules recolorization (editor and pane)
         app.step_to_python()
         self.assertTrue(root.tk.splitlist(root.tk.call("after", "info")))   # something is pending
@@ -1001,7 +998,7 @@ class GuiTeardownTest(TempModulesMixin):
     def test_destroy_right_after_start_and_with_a_running_program(self):
         tk, root, app = self.make_app()
         errors = []
-        root.tk.createcommand("bgerror", lambda *msg: errors.append(msg))
+        self.catch_background_errors(root, errors)
         path = self.write("tick.spy", "import time\nprint('x', flush=True)\ntime.sleep(5)\n")
         app.open_path(path)
         app.step_run()

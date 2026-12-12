@@ -2,7 +2,7 @@
 
 import unittest
 
-from .helpers import TempModulesMixin, offscreen
+from .helpers import TempModulesMixin, new_window, offscreen
 
 SRC = "alpha beta\ngamma delta\nsecond line\nlast\n"
 
@@ -13,7 +13,7 @@ class GuiCursorIndicatorTest(TempModulesMixin):
         try:
             import tkinter as tk
             self.tk = tk
-            self.root = tk.Tk()
+            self.root = new_window()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
         from syntax_import.idle.app import IdleApp

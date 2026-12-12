@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 
@@ -62,3 +63,67 @@ def offscreen(size=""):
     if sys.platform == "darwin":
         return size + "+40+40"
     return size + "-3000-3000"
+
+
+# ---------------------------------------------------------------------------------------------------
+# One Tk interpreter per test process.
+#
+# Creating and destroying a Tk() root for every test is fragile, and not only in this project:
+#  * macOS (Aqua): a destroyed root's menu bar stays installed in the process-wide NSApplication; the
+#    next update() enables its menu items through the destroyed interpreter and the process dies with
+#    "Bus error" / "Aborted" / a segmentation fault inside update() (CPython gh-123204, gh-93042,
+#    Tk ticket c18c36f8: "any destroy-root-then-run-the-event-loop sequence hits it").
+#  * Windows, Tk 8.6 (Python <= 3.13): every Tk() reads ~30 library files again; on the CI runners that
+#    sometimes fails ("couldn't read file .../tk8.6/icons.tcl: no such file or directory",
+#    'invalid command name "tcl_findLibrary"').
+# So the tests share one hidden root and build every window as a Toplevel of it. The interpreter is
+# never destroyed while tests run; each test destroys only its own Toplevel.
+# ---------------------------------------------------------------------------------------------------
+_shared = {}
+
+
+def shared_tk():
+    """The hidden root of the test process (created once; creating it is retried: see above)."""
+    import tkinter as tk
+    root = _shared.get("root")
+    if root is not None:
+        return root
+    last = None
+    for attempt in range(4):
+        try:
+            root = tk.Tk()
+            break
+        except tk.TclError as exc:
+            last = exc
+            time.sleep(0.5 * (attempt + 1))
+    else:
+        raise last
+    root.withdraw()
+    _shared["root"] = root
+    import atexit
+    atexit.register(_destroy_shared)
+    return root
+
+
+def _destroy_shared():
+    root = _shared.pop("root", None)
+    if root is not None:
+        try:
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def new_window():
+    """A fresh top-level window of the shared interpreter, to be used where a Tk() root was."""
+    import tkinter as tk
+    return tk.Toplevel(shared_tk())
+
+
+def pump_events(seconds=0.3):
+    """Run the event loop of the shared interpreter for a moment (timers that outlived a window fire)."""
+    root = shared_tk()
+    end = time.time() + seconds
+    while time.time() < end:
+        root.update()
+        time.sleep(0.01)

@@ -89,6 +89,42 @@ class ModuleCleanupTest(unittest.TestCase):
         self.assertIn("tkinter.ttk", sys.modules)
 
 
+class SharedRootTests(unittest.TestCase):
+    def test_tests_never_create_their_own_root(self):
+        """One Tk interpreter per process (see tests/helpers.py): a test that calls Tk() itself brings
+        back the macOS / Windows crashes that a destroyed root causes."""
+        import re
+        here = os.path.dirname(os.path.abspath(__file__))
+        pattern = re.compile(r"\bTk\(\)")
+        offenders = []
+        for name in sorted(os.listdir(here)):
+            if name.endswith(".py") and name not in ("helpers.py", "test_ci_support.py"):
+                with open(os.path.join(here, name), encoding="utf-8") as f:
+                    for number, line in enumerate(f, 1):
+                        if pattern.search(line):
+                            offenders.append("%s:%d" % (name, number))
+        self.assertEqual(offenders, [])
+
+
+class GuiSharedRootTest(unittest.TestCase):
+    def test_windows_share_one_interpreter_that_outlives_them(self):
+        try:
+            from .helpers import new_window, shared_tk
+            root = shared_tk()
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest("Tk not available: %s" % exc)
+        first, second = new_window(), new_window()
+        self.assertIs(shared_tk(), root)
+        self.assertEqual(str(first.tk), str(second.tk))
+        first.destroy()
+        self.assertEqual(second.winfo_exists(), 1)
+        second.destroy()
+        self.assertEqual(root.winfo_exists(), 1)       # the interpreter is still alive
+        third = new_window()
+        third.update()
+        third.destroy()
+
+
 def load_driver():
     spec = importlib.util.spec_from_file_location("ci_run_tests", DRIVER)
     mod = importlib.util.module_from_spec(spec)
