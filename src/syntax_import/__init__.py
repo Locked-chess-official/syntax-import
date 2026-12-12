@@ -49,7 +49,7 @@ from .importer import (
 )
 from .linemap import LineMap
 
-__version__ = "0.1.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "CurrentSource", "Directive", "DirectiveError", "SyntaxModuleError", "TransformResult",

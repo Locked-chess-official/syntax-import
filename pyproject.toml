@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "syntax-import"
-version = "0.3.0"
+version = "0.4.0"
 description = "Run Python files extended by a single top-level `syntax import` directive that rewrites the source text and AST, with tracebacks mapped back to the original lines."
 readme = "README.md"
 requires-python = ">=3.9"
