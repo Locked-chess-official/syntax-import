@@ -145,8 +145,18 @@ class GuiWrapTest(TempModulesMixin):
                     if narrow[0] < wide[0]:
                         self.assertLess(narrow[1], wide[1], "wraplength did not follow the width: wide %s; narrow %s"
                                         % (wide_info, narrow_info))
-                        self.assertGreater(narrow[2], wide[2], "requested height did not grow: wide %s; narrow %s"
-                                           % (wide_info, narrow_info))
+                        # The requested height must be the one that belongs to the actual wraplength. It need
+                        # not GROW: with the macOS font the 60-word text takes 4 lines at wraplength 956 and
+                        # at 776 alike (both heights 68). So compare with the height obtained by setting that
+                        # wraplength directly, and only require "not smaller when narrower".
+                        self.assertGreaterEqual(narrow[2], wide[2], "requested height shrank when narrower: wide %s; narrow %s"
+                                                % (wide_info, narrow_info))
+                        for name, state, info in (("wide", wide, wide_info), ("narrow", narrow, narrow_info)):
+                            expected = self.reqheight_at_wraplength(label, state[1])
+                            self.assertEqual(state[2], expected,
+                                             "%s: requested height %d differs from the %d the label asks for at "
+                                             "wraplength %d set directly; %s" % (name, state[2], expected, state[1], info))
+                        self.settle()
                         # (the shown height is not compared: it is limited by the space the tab has)
                     # the label shows all of its text (not clipped), whatever the width
                     self.assertGreaterEqual(narrow[3], narrow[2], "label is clipped: " + narrow_info)
@@ -227,11 +237,18 @@ class GuiWrapTest(TempModulesMixin):
         label.pack(fill="x")
         top.update()
         self.assertEqual(self.wraplength(label), label.winfo_width() - 6)
-        narrow_height = label.winfo_height()
+        narrow = (label.winfo_width(), label.winfo_reqheight())
         top.geometry(offscreen("800x200"))
         top.update()
         self.assertEqual(self.wraplength(label), label.winfo_width() - 6)
-        self.assertLess(label.winfo_height(), narrow_height)
+        wide = (label.winfo_width(), label.winfo_reqheight())
+        info = "narrow: width %d, requested height %d; wide: width %d, requested height %d" % (narrow + wide)
+        # a wider label never needs more lines; it needs fewer only if the line count differs at all
+        if wide[0] > narrow[0]:
+            self.assertLessEqual(wide[1], narrow[1], info)
+        top.geometry(offscreen("160x200"))         # narrow enough for more lines with any font
+        top.update()
+        self.assertGreater(label.winfo_reqheight(), wide[1], info + "; at 160 px: requested height %d" % label.winfo_reqheight())
         top.destroy()
 
 
