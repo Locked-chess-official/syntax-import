@@ -65,7 +65,7 @@ class PipelineTests(TempModulesMixin):
         self.assertEqual(ns["name"], "__main__")
         self.assertEqual(ns["__file__"], path)
 
-    def test_top_level_editor_receives_same_text_and_empty_context(self):
+    def test_top_level_editor_receives_same_text_and_fresh_context(self):
         self.write("doubler.py", DOUBLER)
         src = "# c\nsyntax import doubler\nout = []\ntwice: out.append(1)\n"
         ns = run_source(src, "<t>")
@@ -74,7 +74,7 @@ class PipelineTests(TempModulesMixin):
         import doubler # type: ignore
         text, original, ctx = doubler.RECORD[-1]
         self.assertEqual(text, original)
-        self.assertEqual(ctx, {})
+        self.assertEqual(ctx, {"__all__": {"__inject__": {}}})
         self.assertNotIn("syntax import", text)            # directive removed before the call
         self.assertEqual(text.splitlines()[1], "")          # directive line replaced by an empty line
         self.assertEqual(len(text.splitlines()), len(src.splitlines()))

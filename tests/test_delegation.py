@@ -11,14 +11,14 @@ CALLS = []
 
 def text_editor(text, original_text, context):
     CALLS.append(("text", text, original_text, dict(context)))
-    context["note"] = "from-text-stage"
+    context.setdefault(__name__, {})["note"] = "from-text-stage"
     lines = text.splitlines()
     out = ["header_seen = True"] + lines
     line_map = [None] + list(range(1, len(lines) + 1))
     return "\\n".join(out) + "\\n", line_map
 
 def ast_editor(tree, line_map, context):
-    CALLS.append(("ast", context.get("note"), line_map))
+    CALLS.append(("ast", context[__name__].get("note"), line_map))
     return tree
 '''
 
@@ -42,7 +42,7 @@ def text_editor(text, original_text, context):
     return "\\n".join(out) + "\\n", line_map
 
 def ast_editor(tree, line_map, context):
-    CALLS.append(("ast", context.get("index"), line_map))
+    CALLS.append(("ast", context["__all__"].get("index"), line_map))
     return tree
 '''
 
@@ -86,16 +86,19 @@ class DelegationTests(TempModulesMixin):
         self.assertEqual(t_orig, h_orig)
         self.assertNotEqual(t_text, t_orig)
         self.assertTrue(t_text.startswith("header_seen = True\n"))
-        # when delegated, the context is not empty and carries delegation info
-        self.assertEqual(h_ctx["delegator"], "combo")
-        self.assertEqual(h_ctx["delegation_chain"], ("combo",))
-        self.assertEqual(t_ctx["modules"], ("header", "twice"))
-        self.assertEqual(t_ctx["index"], 1)
-        self.assertEqual(len(t_ctx["previous_steps"]), 1)
-        self.assertIsInstance(t_ctx["previous_steps"][0], DelegationStep)
+        # when delegated, the context carries delegation info under context["__all__"]
+        h_all, t_all = h_ctx["__all__"], t_ctx["__all__"]
+        self.assertEqual(h_all["delegator"], "combo")
+        self.assertEqual(h_all["delegation_chain"], ("combo",))
+        self.assertEqual(t_all["modules"], ("header", "twice"))
+        self.assertEqual(t_all["index"], 1)
+        self.assertEqual(len(t_all["previous_steps"]), 1)
+        self.assertIsInstance(t_all["previous_steps"][0], DelegationStep)
         # line_map given to twice: its input line -> original line (line 1 is synthesized)
-        self.assertIsNone(t_ctx["line_map"].get(1))
-        self.assertEqual(t_ctx["line_map"].get(4), 3)
+        self.assertIsNone(t_all["line_map"].get(1))
+        self.assertEqual(t_all["line_map"].get(4), 3)
+        # data of header lives under its own module name, not at the top level of the context
+        self.assertNotIn("note", h_ctx)
         # the AST stage gets the same context back
         self.assertEqual(header.CALLS[1][:2], ("ast", "from-text-stage"))
         self.assertEqual(twice.CALLS[1][1], 1)
@@ -132,8 +135,8 @@ text_editor, ast_editor = make_composite("combo")
         self.assertEqual(ns["l"], [0, 0])
         import twice # type: ignore
         ctx = twice.CALLS[0][3]
-        self.assertEqual(ctx["delegation_chain"], ("outer", "combo"))
-        self.assertEqual(ctx["line_map"].get(4), 3)
+        self.assertEqual(ctx["__all__"]["delegation_chain"], ("outer", "combo"))
+        self.assertEqual(ctx["__all__"]["line_map"].get(4), 3)
 
     def test_conflict_resolution_by_order_and_hooks(self):
         # A real conflict: module shout rewrites twice: into TWICE:, which twice no longer

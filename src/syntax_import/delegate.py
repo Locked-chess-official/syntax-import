@@ -17,7 +17,9 @@ module whose ``text_editor`` / ``ast_editor`` call :func:`delegate_text` / :func
 
 or simply ``text_editor, ast_editor = make_composite(pipe, unless)``.
 
-The context a sub-module receives (no longer an empty dict when delegated) contains:
+The context a sub-module receives (no longer an empty dict when delegated) keeps everything
+syntax_import creates under the key ``"__all__"`` (``context["__all__"]``); a sub-module stores its own
+data under ``context[__name__]``. ``context["__all__"]`` contains:
 
 =====================  ==================================================================
 key                    meaning
@@ -32,6 +34,9 @@ key                    meaning
 ``parent_context``     the context the composite module itself received
 ``shared``             a dict shared across all levels, for negotiation between modules
 ``stage``              ``"text"`` or ``"ast"``
+``__inject__``         the dict injected into the final executed module as
+                       ``__syntax_import_variables__``; it is the **same** dict object at every
+                       level (write to ``__inject__.setdefault(__name__, {})``)
 =====================  ==================================================================
 
 A sub-module receives the **same** context dict in the text stage and the AST stage, so it can
@@ -44,7 +49,18 @@ import types
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from .core import _lines, call_ast_editor, call_text_editor, check_syntax_module, load_syntax_module, remap_syntax_error
+from .core import (
+    INJECT_KEY,
+    PUBLIC_KEY,
+    _lines,
+    call_ast_editor,
+    call_text_editor,
+    check_syntax_module,
+    inject_dict,
+    load_syntax_module,
+    public_context,
+    remap_syntax_error,
+)
 from .linemap import LineMap
 
 __all__ = ["DelegationStep", "delegate_text", "delegate_ast", "make_composite"]
@@ -113,7 +129,8 @@ def delegate_text(
     """Call each sub-module's ``text_editor`` in turn and return ``(new_text, line_map)``.
 
     * every sub-module receives the previous step's output, the **same** ``original_text`` and a
-      fresh sub-context;
+      fresh sub-context (whose ``["__all__"]`` holds the delegation info and the shared
+      ``__inject__`` dict);
     * the returned ``line_map`` is the composition of all steps: new_text line -> line of the
       ``text`` passed to this function, which is exactly what a composite ``text_editor`` must return;
     * a ``SyntaxError`` raised by a sub-module is converted to line numbers of ``text``;
@@ -125,14 +142,16 @@ def delegate_text(
       both may return ``None`` (no change), a ``str`` (new text with the same line structure) or
       ``(str, line_map)`` (line_map: new text -> text received by the hook).
 
-    The run records (a list of :class:`DelegationStep`) are stored in ``context['delegation']``
+    The run records (a list of :class:`DelegationStep`) are stored in ``context["__all__"]["delegation"]``
     for :func:`delegate_ast`.
     """
     mods = _resolve(modules)
     owner = owner or _caller_name()
-    parent_map = LineMap.coerce(context.get("line_map"))  # this composite's input text -> original_text
-    chain = tuple(context.get("delegation_chain", ())) + (owner,)
-    shared = context.setdefault("shared", {})
+    pub = public_context(context)
+    inject = inject_dict(context)
+    parent_map = LineMap.coerce(pub.get("line_map"))  # this composite's input text -> original_text
+    chain = tuple(pub.get("delegation_chain", ())) + (owner,)
+    shared = pub.setdefault("shared", {})
     names = tuple(_name(m) for m in mods)
     text_lines = _lines(text)
 
@@ -140,7 +159,7 @@ def delegate_text(
     cur_text = text
     cum = LineMap.identity()  # cur_text -> text
     for i, mod in enumerate(mods):
-        sub: Dict[str, Any] = {
+        sub_pub: Dict[str, Any] = {
             "delegator": owner,
             "delegation_chain": chain,
             "index": i,
@@ -150,10 +169,12 @@ def delegate_text(
             "parent_context": context,
             "shared": shared,
             "stage": "text",
+            INJECT_KEY: inject,   # the same dict object at every level
         }
+        sub: Dict[str, Any] = {PUBLIC_KEY: sub_pub}
         if before is not None:
             cur_text, cum = _apply_text_hook(before(i, mod, cur_text, sub), cur_text, cum, "before")
-            sub["line_map"] = cum.compose(parent_map)
+            sub_pub["line_map"] = cum.compose(parent_map)
         input_text = cur_text
         try:
             out_text, step_map = call_text_editor(mod, input_text, original_text, sub)
@@ -170,7 +191,7 @@ def delegate_text(
         steps.append(step)
         cur_text, cum = out_text, new_cum
 
-    context["delegation"] = steps
+    pub["delegation"] = steps
     return cur_text, cum
 
 
@@ -196,7 +217,8 @@ def delegate_ast(
     mods = _resolve(modules)
     owner = owner or _caller_name()
     line_map = LineMap.coerce(line_map)
-    steps: List[DelegationStep] = list(context.get("delegation", ()))
+    pub = public_context(context)
+    steps: List[DelegationStep] = list(pub.get("delegation", ()))
     same_order = [s.module for s in steps] == mods
 
     def sub_context(i: int, mod: Any) -> Dict[str, Any]:
@@ -205,23 +227,24 @@ def delegate_ast(
         for s in steps:
             if s.module is mod:
                 return s.context
-        return {
+        return {PUBLIC_KEY: {
             "delegator": owner,
-            "delegation_chain": tuple(context.get("delegation_chain", ())) + (owner,),
+            "delegation_chain": tuple(pub.get("delegation_chain", ())) + (owner,),
             "index": i,
             "modules": tuple(_name(m) for m in mods),
-            "line_map": LineMap.coerce(context.get("line_map")),
+            "line_map": LineMap.coerce(pub.get("line_map")),
             "previous_steps": [],
             "parent_context": context,
-            "shared": context.setdefault("shared", {}),
-        }
+            "shared": pub.setdefault("shared", {}),
+            INJECT_KEY: inject_dict(context),
+        }}
 
     order = list(enumerate(mods))
     if reverse:
         order.reverse()
     for i, mod in order:
         sub = sub_context(i, mod)
-        sub["stage"] = "ast"
+        public_context(sub)["stage"] = "ast"
         if before is not None:
             res = before(i, mod, tree, sub)
             tree = tree if res is None else res

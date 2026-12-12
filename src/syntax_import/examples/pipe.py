@@ -15,8 +15,13 @@ How it works:
 1. text_editor: rewrites ``|>`` into ``| <marker> |`` (so that Python can parse it) and joins
    continuation lines starting with ``|>`` onto the previous line -- **the line count shrinks**,
    so a non-identity line_map is returned; the marker name is stored in
-   ``context['pipe_marker']`` for the ast_editor;
+   ``context[__name__]["marker"]`` for the ast_editor (every module keeps its own data under its own
+   module name; ``context["__all__"]`` is reserved for syntax_import itself);
 2. ast_editor: rewrites BinOps shaped like ``(X | marker) | F`` into function calls.
+
+The pipe statistics are also injected into the executed module: afterwards
+``__syntax_import_variables__[__name__]["stats"]`` is ``{"pipes": <count>, "joined_lines": <count>}``
+(``__name__`` being this module's name, e.g. ``"syntax_import.examples.pipe"``).
 """
 
 import ast
@@ -41,7 +46,8 @@ def _indent(line):
 
 def text_editor(text, original_text, context):
     marker = _choose_marker(text)
-    context["pipe_marker"] = marker
+    mine = context.setdefault(__name__, {})   # this module's private part of the context
+    mine["marker"] = marker
     replacement = "| %s |" % marker
     orig_lines = io.StringIO(text).readlines()
 
@@ -82,7 +88,9 @@ def text_editor(text, original_text, context):
             shift = sum(len(replacement) - 2 for c in edits.get(row, ()) if c < col)
             comments[row] = col + shift
 
-    stats = context.setdefault("pipe_stats", {"pipes": 0, "joined_lines": 0})
+    stats = mine.setdefault("stats", {"pipes": 0, "joined_lines": 0})
+    # expose the statistics to the executed module (__syntax_import_variables__[__name__]["stats"])
+    context.setdefault("__all__", {}).setdefault("__inject__", {}).setdefault(__name__, {})["stats"] = stats
     for row, cols in edits.items():
         line = lines[row - 1]
         for col in sorted(cols, reverse=True):
@@ -135,7 +143,7 @@ class _PipeRewriter(ast.NodeTransformer):
 
 
 def ast_editor(tree, line_map, context):
-    marker = context.get("pipe_marker", DEFAULT_MARKER)
+    marker = context.get(__name__, {}).get("marker", DEFAULT_MARKER)
     tree = _PipeRewriter(marker).visit(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id == marker:

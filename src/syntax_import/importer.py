@@ -7,7 +7,7 @@ import os
 import sys
 from typing import Iterable, Optional, Sequence
 
-from .core import _SHOW_ORIGINAL, _decode, exec_transformed, transform
+from .core import _SHOW_ORIGINAL, _decode, exec_transformed, inject_variables, transform
 
 __all__ = ["DEFAULT_EXTENSIONS", "SyntaxImportFinder", "SyntaxImportLoader",
            "install_import_hook", "uninstall_import_hook"]
@@ -36,6 +36,7 @@ class SyntaxImportLoader(importlib.abc.Loader):
             data = f.read()
         result = transform(data, self.path, show=self.show)
         module.__file__ = self.path
+        inject_variables(module.__dict__, result)
         exec(result.code, module.__dict__)
 
 

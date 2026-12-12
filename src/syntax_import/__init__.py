@@ -12,6 +12,9 @@ See README.md for details.
 """
 
 from .core import (
+    INJECT_KEY,
+    INJECT_VARIABLE,
+    PUBLIC_KEY,
     CurrentSource,
     Directive,
     DirectiveError,
@@ -23,9 +26,13 @@ from .core import (
     compile_source,
     exec_transformed,
     get_current_source,
+    inject_dict,
+    inject_variables,
     load_syntax_module,
     modified_filename,
+    new_context,
     parse_directive,
+    public_context,
     remap_syntax_error,
     remap_tree,
     run_file,
@@ -49,6 +56,7 @@ __all__ = [
     "call_ast_editor", "call_text_editor", "check_syntax_module", "compile_source", "exec_transformed",
     "get_current_source", "load_syntax_module", "modified_filename", "parse_directive",
     "remap_syntax_error", "remap_tree", "run_file", "run_source", "transform",
+    "PUBLIC_KEY", "INJECT_KEY", "INJECT_VARIABLE", "new_context", "public_context", "inject_dict", "inject_variables",
     "DelegationStep", "delegate_ast", "delegate_text", "make_composite",
     "DEFAULT_EXTENSIONS", "SyntaxImportFinder", "SyntaxImportLoader",
     "install_import_hook", "uninstall_import_hook", "LineMap",

@@ -29,15 +29,17 @@ MODULES = [pipe, unless]   # the order is resolution #1
 
 def _after_text(step):
     """Resolution #2: make sure pipe's marker is not damaged by later steps."""
-    shared = step.context["shared"]
+    # context["__all__"]["shared"] is shared by all modules; keep our data under our own name
+    mine = step.context["__all__"]["shared"].setdefault(__name__, {})
     if step.module is pipe:
-        shared["pipe_marker"] = step.context["pipe_marker"]
-        shared["marker_count"] = step.output_text.count(step.context["pipe_marker"])
-    elif "pipe_marker" in shared:
-        if step.output_text.count(shared["pipe_marker"]) != shared["marker_count"]:
+        marker = step.context[pipe.__name__]["marker"]   # pipe stored it under its own module name
+        mine["pipe_marker"] = marker
+        mine["marker_count"] = step.output_text.count(marker)
+    elif "pipe_marker" in mine:
+        if step.output_text.count(mine["pipe_marker"]) != mine["marker_count"]:
             raise RuntimeError("module %s altered pipe's marker %r; the two conflict"
-                               % (step.name, shared["pipe_marker"]))
-    shared.setdefault("trace", []).append(step.name)
+                               % (step.name, mine["pipe_marker"]))
+    mine.setdefault("trace", []).append(step.name)
     return None  # output unchanged
 
 

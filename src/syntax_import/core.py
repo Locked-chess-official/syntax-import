@@ -4,10 +4,18 @@ numbers, compile and execute.
 Pipeline::
 
     source --validate/blank the directive line--> text
-           --text_editor(text, text, {})--> (new_text, line_map)
+           --text_editor(text, text, context)--> (new_text, line_map)
            --ast.parse(new_text)--> tree
            --ast_editor(tree, line_map, context)--> tree'
            --rewrite node line numbers back to the original file via line_map--> compile --> exec
+
+The ``context`` dict handed to the editors is normalized: everything syntax_import itself creates
+lives under ``context["__all__"]``; every other module stores its own data under
+``context[__name__]`` (its own module name). ``context["__all__"]["__inject__"]`` is a dict that is
+injected into the finally executed module as the variable ``__syntax_import_variables__``; by
+convention each module writes into it under its own name::
+
+    context["__all__"]["__inject__"].setdefault(__name__, {})["key"] = value
 """
 
 import ast
@@ -24,7 +32,7 @@ import re
 import sys
 import tokenize
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from .linemap import LineMap
@@ -35,6 +43,13 @@ __all__ = [
     "SyntaxModuleError",
     "TransformResult",
     "CurrentSource",
+    "PUBLIC_KEY",
+    "INJECT_KEY",
+    "INJECT_VARIABLE",
+    "new_context",
+    "public_context",
+    "inject_dict",
+    "inject_variables",
     "parse_directive",
     "load_syntax_module",
     "check_syntax_module",
@@ -51,6 +66,10 @@ __all__ = [
     "modified_filename",
 ]
 
+PUBLIC_KEY = "__all__"                           # context key holding data created by syntax_import itself
+INJECT_KEY = "__inject__"                        # key (inside context["__all__"]) of the dict to inject
+INJECT_VARIABLE = "__syntax_import_variables__"  # variable in the executed module that receives that dict
+
 _SHOW_ORIGINAL = "original"
 _SHOW_MODIFIED = "modified"
 
@@ -61,6 +80,22 @@ class DirectiveError(SyntaxError):
 
 class SyntaxModuleError(ImportError):
     """The syntax module cannot be imported, or does not export ``text_editor`` / ``ast_editor``."""
+
+
+def public_context(context: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``context["__all__"]`` (the data syntax_import itself created), creating it if missing."""
+    return context.setdefault(PUBLIC_KEY, {})
+
+
+def inject_dict(context: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``context["__all__"]["__inject__"]``: the dict injected into the executed module as
+    ``__syntax_import_variables__`` (created if missing)."""
+    return public_context(context).setdefault(INJECT_KEY, {})
+
+
+def new_context() -> Dict[str, Any]:
+    """A fresh top-level context: ``{"__all__": {"__inject__": {}}}``."""
+    return {PUBLIC_KEY: {INJECT_KEY: {}}}
 
 
 @dataclass
@@ -95,6 +130,7 @@ class TransformResult:
     directive: Optional[Directive]
     syntax_module: Optional[types.ModuleType]
     show: str
+    context: Dict[str, Any] = field(default_factory=new_context)   # the context the editors received
 
 
 _current: "contextvars.ContextVar[Optional[CurrentSource]]" = contextvars.ContextVar(
@@ -489,15 +525,15 @@ def transform(source: Union[str, bytes], filename: str = "<string>", *, show: st
         _register_linecache(filename, source)
     directive, text = parse_directive(source, filename)
     src_lines = _lines(source)
+    context = new_context()
 
     if directive is None:
         tree = ast.parse(source, filename)
         code = compile(tree, filename, "exec", dont_inherit=True)
         return TransformResult(filename, filename, source, source, source, LineMap.identity(),
-                               tree, code, None, None, show)
+                               tree, code, None, None, show, context)
 
     mod = load_syntax_module(directive.module_name, filename, directive.lineno)
-    context: Dict[str, Any] = {}
     token = _current.set(CurrentSource(filename, directive.module_name))
     try:
         new_text, line_map = call_text_editor(mod, text, text, context, filename)
@@ -535,12 +571,20 @@ def transform(source: Union[str, bytes], filename: str = "<string>", *, show: st
             exc.text = _line_at(src_lines if show == _SHOW_ORIGINAL else new_lines, exc.lineno)
         raise
     return TransformResult(filename, display, source, text, new_text, line_map, tree, code,
-                           directive, mod, show)
+                           directive, mod, show, context)
 
 
 def compile_source(source: Union[str, bytes], filename: str = "<string>", *, show: str = _SHOW_ORIGINAL) -> types.CodeType:
     """Transform and compile; return only the code object."""
     return transform(source, filename, show=show).code
+
+
+def inject_variables(namespace: Dict[str, Any], result: "TransformResult") -> None:
+    """Inject ``result.context["__all__"]["__inject__"]`` into a module namespace as
+    ``__syntax_import_variables__`` (the very same dict object). Files without a ``syntax import``
+    directive are plain Python and get nothing injected."""
+    if result.directive is not None:
+        namespace[INJECT_VARIABLE] = inject_dict(result.context)
 
 
 @contextlib.contextmanager
@@ -564,7 +608,8 @@ def exec_transformed(result: TransformResult, *, module_name: str = "__main__",
     """Execute a transformation result in a brand-new module namespace and return that namespace.
 
     When ``module_name == "__main__"``, ``sys.modules['__main__']`` is temporarily replaced by the
-    new module while it runs.
+    new module while it runs. If the file had a ``syntax import`` directive, the dict
+    ``context["__all__"]["__inject__"]`` is available in it as ``__syntax_import_variables__``.
     """
     module = types.ModuleType(module_name)
     ns = module.__dict__
@@ -572,6 +617,7 @@ def exec_transformed(result: TransformResult, *, module_name: str = "__main__",
               __spec__=None, __cached__=None, __package__=None)
     if init_globals:
         ns.update(init_globals)
+    inject_variables(ns, result)
     if module_name == "__main__":
         with _swap_main(module, argv):
             exec(result.code, ns)

@@ -55,9 +55,10 @@ If either is missing (or not callable), `SyntaxModuleError` (a subclass of `Impo
 ### text_editor(text, original_text, context)
 
 * `text`: the code to rewrite (directive line already blanked).
-* `original_text`: the original code. **At top level `text == original_text` and `context == {}`**;
-  when called by a composite module, `text` is the output of the previous step and `context`
-  carries delegation information (see section 4).
+* `original_text`: the original code. **At top level `text == original_text` and `context` is a fresh
+  `{"__all__": {"__inject__": {}}}`** (see "The context" below); when called by a composite module,
+  `text` is the output of the previous step and `context["__all__"]` carries delegation information
+  (see section 4).
 * Returns `(new_text, line_map)`. `line_map` maps **lines of new_text -> lines of the received
   `text`** and may be:
   * `None`: identity (line structure unchanged);
@@ -77,18 +78,70 @@ If either is missing (or not callable), `SyntaxModuleError` (a subclass of `Impo
   C functions) three arguments are tried first, then two on an argument-count `TypeError`.
 * Synthesized nodes need no positions: the framework calls `fix_missing_locations` and then remaps.
 
+### The context and `__syntax_import_variables__`
+
+One `context` dict is created per file and handed to `text_editor` and `ast_editor` (the same object
+in both stages). Its keys are namespaced by module:
+
+* `context["__all__"]` -- public data created by `syntax_import` itself (reserved; delegation info,
+  see section 4). Other modules should treat it as read-mostly.
+* `context[__name__]` -- everything a syntax module stores for itself goes under **its own module
+  name** (`__name__`), so that composed modules never clash.
+* `context["__all__"]["__inject__"]` -- a dict that is **injected into the finally executed module as the
+  variable `__syntax_import_variables__`** (the very same dict object; files without a `syntax import`
+  directive get nothing injected). By convention each module first keys it by its own name:
+
+```python
+# in a syntax module
+def text_editor(text, original_text, context):
+    context.setdefault(__name__, {})["marker"] = "__m__"                      # private data
+    context["__all__"]["__inject__"].setdefault(__name__, {})["count"] = 3    # visible at runtime
+    return text, None
+```
+
+```python
+# in the executed file (also available through the import hook and `exec_transformed`)
+print(__syntax_import_variables__["my_syntax_module"]["count"])   # 3
+```
+
+The context is also available afterwards as `TransformResult.context`. This replaces the earlier
+flat layout (`context["pipe_marker"]`, `context["delegator"]`, ...): delegation keys now live under
+`context["__all__"]` and there is no backward-compatible flat access.
+
 ### LineMap
 
 `LineMap.get(n)` is an exact lookup; `LineMap.resolve(n)` falls back to the nearest preceding
 mapped line (so synthesized lines point at the line that produced them); `a.compose(b)` composes
 maps (C->B with B->A gives C->A).
 
+### Optional: static coloring pattern
+
+A syntax module may **optionally** export a third function to contribute to *static* highlighting
+(coloring) of its extended syntax, in the style of `idlelib.colorizer.make_pat`:
+
+```python
+def colorize_pattern(patterns: list, tags: dict): ...
+```
+
+* `patterns` — a list of regex *strings*. Append one alternative per coloring rule, each wrapped
+  in a named group, exactly like the alternatives that `idlelib.colorizer.make_pat` joins into a
+  single pattern.
+* `tags` — a dict mapping a *named-group name* to a flag/tag; write one entry for every named
+  group used above (the counterpart of `idlelib.colorizer.prog_group_name_to_tag`).
+* The function only has to fill these two containers; its return value (if any) is ignored.
+
+`syntax_import` itself does **not use, require or validate** this function — it is completely
+optional. A future companion project (e.g. a `syntax_import_idle`-style module) is expected to
+call it on the loaded syntax modules, join the collected patterns into one regex and do the
+actual coloring; none of that logic lives here.
+
 ## 3. Pipeline and tracebacks
 
 ```
 read source (honouring the encoding cookie) -> validate and blank the directive -> import syntax module
--> text_editor(text, text, {}) -> ast.parse(new_text) -> ast_editor(tree, line_map, context)
--> fix_missing_locations -> remap node lines to the original file -> compile -> exec in a fresh module
+-> text_editor(text, text, context) -> ast.parse(new_text) -> ast_editor(tree, line_map, context)
+-> fix_missing_locations -> remap node lines to the original file -> compile
+-> exec in a fresh module (with context["__all__"]["__inject__"] injected as __syntax_import_variables__)
 ```
 
 The `show` option controls what tracebacks display:
@@ -130,9 +183,10 @@ sub-module is converted to line numbers of the composite's input. `delegate_ast`
 `ast_editor`s in turn (`reverse=True` for reverse order), giving each sub-module back the context
 it used in the text stage. Delegation can be nested.
 
-Context received by a sub-module:
+Context received by a sub-module (these keys live under `context["__all__"]`; a sub-module's own data
+goes under `context[__name__]`):
 
-| Key | Meaning |
+| Key (in `context["__all__"]`) | Meaning |
 | --- | --- |
 | `delegator` | name of the delegating composite module |
 | `delegation_chain` | delegators from the outermost one down to the current composite |
@@ -142,6 +196,8 @@ Context received by a sub-module:
 | `parent_context` | the context the composite itself received |
 | `shared` | a dict shared across all levels, for negotiation between modules |
 | `stage` | `"text"` or `"ast"` |
+| `__inject__` | the dict injected as `__syntax_import_variables__`; the same object at every level |
+| `delegation` | (in the composite's own context) the `DelegationStep` records, used by `delegate_ast` |
 
 ### Resolving conflicts
 
@@ -179,7 +235,7 @@ import syntax_import as si
 si.run_file("a.spy", argv=["a.spy", "x"])        # returns the module namespace dict
 si.run_source(code_str, "<snippet>")             # source string (registered in linecache)
 code = si.compile_source(code_str, "a.spy")      # just the code object
-res = si.transform(code_str, "a.spy", show="modified")  # new_text / line_map / tree / code
+res = si.transform(code_str, "a.spy", show="modified")  # new_text / line_map / tree / code / context
 si.install_import_hook((".spy",))                # afterwards `import xxx` loads xxx.spy or xxx/__init__.spy
 si.get_current_source()                          # inside an editor: current file and syntax module name
 ```
@@ -192,7 +248,7 @@ the same directory takes precedence.
 | File | Description |
 | --- | --- |
 | `unless.py` | text level: `unless cond:` -> `if not (cond):`, identity line map |
-| `pipe.py` | text + AST level: `x \|> f` -> `f(x)`, `x \|> f(a, _)` -> `f(a, x)`; `\|>` continuation lines (fewer lines, non-identity line map); uses the context to pass its marker between stages |
+| `pipe.py` | text + AST level: `x \|> f` -> `f(x)`, `x \|> f(a, _)` -> `f(a, x)`; `\|>` continuation lines (fewer lines, non-identity line map); keeps its marker in `context[__name__]` and injects its statistics as `__syntax_import_variables__[__name__]["stats"]` |
 | `combo.py` | composite module delegating to pipe and unless; shows an ordering conflict and an `after` hook |
 | `*.spy` | scripts: `hello_unless`, `hello_pipe`, `hello_combo`, `error_demo` (traceback line mapping), `use_import_hook` + `mathutils` |
 
