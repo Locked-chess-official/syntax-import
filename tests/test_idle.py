@@ -839,6 +839,12 @@ print("second stdout line")
         root, app = self.root, self.app
         root.update()
         self.assertGreaterEqual(root.winfo_width(), min(app.toolbar.winfo_reqwidth(), int(root.winfo_screenwidth() * 0.9)))
+        if app.toolbar.winfo_reqwidth() > int(root.winfo_screenwidth() * 0.9):
+            # the window is limited to 90% of the screen, so on a small screen (CI runners: 1024x768 or
+            # 1280x1024) the toolbar cannot be shown completely
+            self.skipTest("screen %dx%d is too small for the whole toolbar (needs %d px, window limit %d px)" % (
+                root.winfo_screenwidth(), root.winfo_screenheight(), app.toolbar.winfo_reqwidth(),
+                int(root.winfo_screenwidth() * 0.9)))
         buttons = [c for c in app.toolbar.winfo_children()]
         right = root.winfo_rootx() + root.winfo_width()
         for c in buttons:
@@ -950,11 +956,66 @@ print("late")
         app.step_run()
         self.wait_run(lambda: "stderr early" in app.out_text.get("1.0", "end"))
         self.assertIsNotNone(app.proc)
-        got = self.drag_lines(self.line_of("stdout early"), self.line_of("stderr early"))
+        # stdout and stderr are separate pipes: either line may arrive first
+        first, last = sorted((self.line_of("stdout early"), self.line_of("stderr early")))
+        got = self.drag_lines(first, last)
         self.assertIn("stdout early", got)
         self.assertIn("stderr early", got)
         app.stop()
         self.wait_run(lambda: app.proc is None)
+
+
+class GuiTeardownTest(TempModulesMixin):
+    """Closing the window must not leave idlelib callbacks behind: a pending ColorDelegator.recolorize
+    "after" script that fires after the widget is gone makes Tcl print
+    'invalid command name "...recolorize" while executing ("after" script)'."""
+
+    def make_app(self):
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest("Tk not available: %s" % exc)
+        root.geometry("-3000-3000")
+        from syntax_import.idle.app import IdleApp
+        return tk, root, IdleApp(root)
+
+    def pump_other_root(self, tk, seconds=0.3):
+        # Tcl timers are served per thread: events of another interpreter run the leftovers
+        import time
+        other = tk.Tk()
+        other.withdraw()
+        end = time.time() + seconds
+        while time.time() < end:
+            other.update()
+            time.sleep(0.01)
+        other.destroy()
+
+    def test_destroy_cancels_pending_callbacks(self):
+        tk, root, app = self.make_app()
+        errors = []
+        root.tk.createcommand("bgerror", lambda *msg: errors.append(msg))   # Tcl background errors
+        app.set_source(PIPE_SRC)                      # schedules recolorization (editor and pane)
+        app.step_to_python()
+        self.assertTrue(root.tk.splitlist(root.tk.call("after", "info")))   # something is pending
+        interp = root.tk
+        app.destroy()
+        self.assertEqual(interp.splitlist(interp.call("after", "info")), ())
+        self.pump_other_root(tk)
+        self.assertEqual(errors, [])
+
+    def test_destroy_right_after_start_and_with_a_running_program(self):
+        tk, root, app = self.make_app()
+        errors = []
+        root.tk.createcommand("bgerror", lambda *msg: errors.append(msg))
+        path = self.write("tick.spy", "import time\nprint('x', flush=True)\ntime.sleep(5)\n")
+        app.open_path(path)
+        app.step_run()
+        root.update()
+        app.destroy()
+        self.pump_other_root(tk)
+        self.assertEqual(errors, [])
+        self.assertIsNone(app._poll_after)
 
 
 if __name__ == "__main__":

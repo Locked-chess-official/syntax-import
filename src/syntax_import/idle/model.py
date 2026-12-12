@@ -357,7 +357,9 @@ class ColorizeSpec:
 
 def _base_prog():
     from idlelib import colorizer   # imported lazily: idlelib pulls in tkinter
-    return colorizer.prog, dict(colorizer.prog_group_name_to_tag)
+    # prog_group_name_to_tag (soft keywords etc.) exists since Python 3.10; before that every group of
+    # idlelib's pattern is its own tag name
+    return colorizer.prog, dict(getattr(colorizer, "prog_group_name_to_tag", {}))
 
 
 def _rename_group(pattern: str, old: str, new: str) -> str:
@@ -440,7 +442,9 @@ def build_colorizer_prog(spec: ColorizeSpec):
     prog, group_to_tag = _base_prog()
     if not spec.patterns:
         return prog, group_to_tag
-    combined = re.compile("|".join(spec.patterns + [prog.pattern]), prog.flags)
+    # extension patterns are validated with MULTILINE | DOTALL (see collect_colorize_patterns), so the
+    # joined pattern needs them too; idlelib before 3.10 compiles its own pattern with re.S only
+    combined = re.compile("|".join(spec.patterns + [prog.pattern]), prog.flags | re.MULTILINE | re.DOTALL)
     group_to_tag.update(spec.tags)
     return combined, group_to_tag
 

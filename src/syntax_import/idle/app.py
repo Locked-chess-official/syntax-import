@@ -61,6 +61,12 @@ class SyntaxColorDelegator(ColorDelegator):
         tag = self.group_to_tag.get(matched_group_name, matched_group_name)
         self.tag_add(tag, "%s+%dc" % (head, start), "%s+%dc" % (head, end))
 
+    if not hasattr(ColorDelegator, "_add_tag"):
+        # idlelib before Python 3.10 has no _add_tag / prog_group_name_to_tag: recolorize_main() tags
+        # the text with the name of the matched group itself, so map group names to tags here
+        def tag_add(self, tagName, *args):
+            return self.delegate.tag_add(self.group_to_tag.get(tagName, tagName), *args)
+
     def set_spec(self, spec: model.ColorizeSpec) -> None:
         """Install the patterns of :func:`model.collect_colorize_patterns` and recolor."""
         if self.delegate is not None:
@@ -125,6 +131,14 @@ def make_readonly_copyable(text: tk.Text) -> tk.Text:
         return None if readonly_key_allowed(event.keysym, event.state) else "break"
 
     text.bind("<Key>", on_key)
+
+    def on_select_all(event):
+        # Tk's own Ctrl+A is "beginning of line" on X11 (emacs style); the panes select everything
+        select_all(event.widget)
+        return "break"
+
+    text.bind("<Control-a>", on_select_all)
+    text.bind("<Control-A>", on_select_all)
     for seq in ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<PasteSelection>>", "<Control-v>", "<Control-V>",
                 "<Control-x>", "<Control-X>", "<Shift-Insert>", "<Shift-Delete>", "<Control-z>", "<Control-Z>",
                 "<Control-y>", "<Button-2>"):
@@ -323,7 +337,8 @@ class IdleApp:
         self.tp_text.tag_raise(TP_AST_ERROR_TAG)
         self.tp_text.tag_raise("sel")          # a selection stays visible over the red lines
         self.tp_percolator = Percolator(self.tp_text)
-        self.tp_percolator.insertfilter(ColorDelegator())
+        self.tp_colorizer = ColorDelegator()
+        self.tp_percolator.insertfilter(self.tp_colorizer)
         make_readonly_copyable(self.tp_text)
 
     @staticmethod
@@ -1004,7 +1019,31 @@ class IdleApp:
                     self.root.after_cancel(after)
                 except tk.TclError:
                     pass
+        self._poll_after = self._recolor_after = None
+        # idlelib's ColorDelegator keeps its own pending "after" callback (recolorize); removing the
+        # filter does not cancel it, so it would fire after the widget is gone and Tcl would print
+        # 'invalid command name "...recolorize"'. close() cancels it and stops the colorizer.
+        for colorizer, percolator in ((self.colorizer, self.percolator), (self.tp_colorizer, self.tp_percolator)):
+            try:
+                colorizer.close()
+                percolator.close()
+            except (tk.TclError, AttributeError):
+                pass
+        self._cancel_all_after()
         self.root.destroy()
+
+    def _cancel_all_after(self) -> None:
+        """Cancel every pending "after" callback of the interpreter (timers and idle callbacks of
+        the window's own and of idlelib's helpers), so none runs after the window is destroyed."""
+        try:
+            pending = self.root.tk.splitlist(self.root.tk.call("after", "info"))
+        except tk.TclError:
+            return
+        for after in pending:
+            try:
+                self.root.after_cancel(after)
+            except tk.TclError:
+                pass
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -1,5 +1,12 @@
 name: Tests
 
+# core: everything except the Tk GUI tests, on every supported Python and OS.
+# gui:  the Tk GUI tests (tests/conftest.py marks the classes named Gui* with "gui"), on a smaller
+#       matrix: oldest Python, the last one with Tk 8.6, and the newest ones with Tk 9.
+#
+# Failed tests are rerun once by .github/scripts/run_tests.py (only the failed tests, in a fresh
+# process); a job fails only if a test fails again. Flaky tests are listed in the job summary.
+
 on:
   push:
   pull_request:
@@ -10,13 +17,21 @@ permissions:
 
 concurrency:
   group: tests-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  test:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+  core:
+    name: core / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -24,19 +39,14 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         # Python 3.9 has no setup-python build for Ubuntu 26.04 (ubuntu-latest), only for
         # 22.04 / 24.04, so the Ubuntu + 3.9 job runs on ubuntu-24.04 instead.
-        # (Steps that depend on the OS check runner.os == 'Linux', which is true there too.)
         exclude:
           - os: ubuntu-latest
             python-version: "3.9"
         include:
           - os: ubuntu-24.04
             python-version: "3.9"
-    defaults:
-      run:
-        shell: bash
     env:
-      PYTHONUNBUFFERED: "1"
-      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      CI_LABEL: core / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v6
 
@@ -45,17 +55,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
 
-      - name: Install virtual display (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth
-
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e .
-          python -m pip install pytest pytest-rerunfailures pytest-timeout
+          python -m pip install pytest pytest-timeout
           python -m pytest --version
 
       - name: Check that the tests import src/syntax_import
@@ -70,73 +74,72 @@ jobs:
           assert path.startswith(os.path.abspath(_bootstrap.SRC) + os.sep), path
           PY
 
-      - name: Check tkinter / idlelib and a display
+      - name: Run core tests (failed tests are rerun once)
+        run: python .github/scripts/run_tests.py -m "not gui"
+
+  gui:
+    name: gui / ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.9", "3.13", "3.14", "3.15"]
+        # see the core job: no Python 3.9 on Ubuntu 26.04
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+    env:
+      CI_LABEL: gui / ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+
+      - name: Install a virtual display (Linux)
+        if: runner.os == 'Linux'
         run: |
-          check='
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pytest pytest-timeout
+          python -m pytest --version
+
+      - name: Check tkinter, idlelib and the display
+        run: |
+          cat > tk_check.py <<'PY'
           import tkinter, idlelib.colorizer
           root = tkinter.Tk()
           root.withdraw()
-          print("Tk", tkinter.TkVersion, "Tcl", tkinter.TclVersion, "screen", root.winfo_screenwidth(), "x", root.winfo_screenheight())
+          print("Tk", tkinter.TkVersion, "- screen", root.winfo_screenwidth(), "x", root.winfo_screenheight())
           root.destroy()
-          '
+          PY
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a python -c "$check"
+            xvfb-run -a -s "-screen 0 1920x1080x24" python tk_check.py
           else
-            python -c "$check"
+            python tk_check.py
           fi
 
-      - name: Run tests (failed tests are rerun once)
-        run: |
-          set -uo pipefail
-          # Per-test rerun: a test that fails is run again once, 1 s later, and only counts as a
-          # failure if it fails again. -rR lists reruns and -rs lists skips in the short summary.
-          # --timeout: a single test (e.g. one stuck on a worker subprocess) fails after 300 s.
-          opts=(-rs -rR --reruns 1 --reruns-delay 1 --timeout=300 --timeout-method=thread)
-          run_pytest() {
-            if [ "$RUNNER_OS" = "Linux" ]; then
-              xvfb-run -a python -m pytest "$@"
-            else
-              python -m pytest "$@"
-            fi
-          }
+      # --forbid-skip: the GUI tests skip themselves when Tk does not work; that must fail here.
+      # (The toolbar test also skips itself on a screen that is too small, e.g. 1024x768 on Windows
+      # and macOS runners; that skip is listed in the job summary.)
+      - name: Run GUI tests on a virtual display (failed tests are rerun once)
+        if: runner.os == 'Linux'
+        run: >
+          xvfb-run -a -s "-screen 0 1920x1080x24"
+          python .github/scripts/run_tests.py -m gui --forbid-skip "Tk not available"
 
-          run_pytest "${opts[@]}" 2>&1 | tee pytest-output.txt
-          code=${PIPESTATUS[0]}
-
-          # Fallback: exit codes other than 0 (passed) and 1 (tests failed) mean the run itself
-          # broke (2 interrupted, 3 internal error, 4 usage error, 5 no tests collected).
-          # Rerun the whole suite once in that case.
-          if [ "$code" -ge 2 ]; then
-            echo "::warning title=pytest did not finish normally::pytest exited with code $code; rerunning the whole suite once"
-            {
-              echo "## Whole-suite rerun"
-              echo "The first pytest run exited with code $code (the run itself failed, not just tests). The whole suite was rerun once."
-            } >> "$GITHUB_STEP_SUMMARY"
-            run_pytest "${opts[@]}" 2>&1 | tee pytest-output.txt
-            code=${PIPESTATUS[0]}
-          fi
-
-          {
-            echo "## Test reruns: ${{ matrix.os }}, Python ${{ matrix.python-version }}"
-            reruns=$(grep -E '(^|[[:space:]])RERUN[[:space:]]' pytest-output.txt || true)
-            if [ -n "$reruns" ]; then
-              echo "These tests failed once and were rerun (a test that passed on the rerun does not fail the job):"
-              echo
-              echo '```'
-              echo "$reruns"
-              echo '```'
-              echo "::warning title=Flaky tests rerun::$(echo "$reruns" | wc -l) rerun line(s); see the job summary"
-            else
-              echo "No tests were rerun."
-            fi
-            skipped=$(grep -E '^SKIPPED' pytest-output.txt || true)
-            if [ -n "$skipped" ]; then
-              echo
-              echo "Skipped:"
-              echo '```'
-              echo "$skipped"
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          exit "$code"
+      - name: Run GUI tests (failed tests are rerun once)
+        if: runner.os != 'Linux'
+        run: python .github/scripts/run_tests.py -m gui --forbid-skip "Tk not available"

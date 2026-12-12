@@ -21,7 +21,9 @@ def ast_editor(tree, line_map, context):
         if isinstance(node, ast.Name) and node.id == "boom":
             raise ValueError("boom here")
         if isinstance(node, ast.Name) and node.id == "syn":
-            raise SyntaxError("bad syn", (None, node.lineno, node.col_offset + 1, None, node.end_lineno, None))
+            exc = SyntaxError("bad syn", (None, node.lineno, node.col_offset + 1, None))
+            exc.end_lineno = node.end_lineno   # the 6-item form of the details is Python 3.10+
+            raise exc
         if isinstance(node, ast.Name) and node.id == "noloc":
             raise RuntimeError("no location anywhere")
     return tree
