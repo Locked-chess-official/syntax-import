@@ -22,6 +22,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        # Python 3.9 has no setup-python build for Ubuntu 26.04 (ubuntu-latest), only for
+        # 22.04 / 24.04, so the Ubuntu + 3.9 job runs on ubuntu-24.04 instead.
+        # (Steps that depend on the OS check runner.os == 'Linux', which is true there too.)
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
     defaults:
       run:
         shell: bash
