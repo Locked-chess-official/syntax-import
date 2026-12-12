@@ -8,11 +8,14 @@ Everything here can be used (and is unit-tested) without a display:
 * :func:`run_ast_stage` -- step 2: ``ast.parse`` of that code next to the tree returned by ``ast_editor``;
 * :func:`build_run_command` / :func:`split_args` -- step 3: run the file in a subprocess with ``sys.argv``;
 * :func:`collect_colorize_patterns` / :func:`build_colorizer_prog` -- ``colorize_pattern`` support;
-* :class:`AnsiParser`, :func:`parse_traceback_location` -- helpers for the output pane.
+* :func:`strip_ansi` / :class:`AnsiStripper`, :func:`parse_traceback_location` -- helpers for the output pane;
+* :func:`step_to_python` / :func:`step_ast` -- steps 1 and 2 as ``(result, StepError or None)``, and
+  :func:`format_transform_error` -- the plain-text (never colorized) error report of a failed transformation.
 """
 
 import ast
 import contextlib
+import copy
 import difflib
 import importlib
 import os
@@ -40,7 +43,9 @@ __all__ = [
     "SysPathEntries", "import_environment", "ToPythonResult", "AstComparison", "run_text_stage",
     "run_ast_stage", "dump_tree", "diff_marks", "ColorizeSpec", "DIRECTIVE_PATTERN",
     "collect_colorize_patterns", "build_colorizer_prog", "syntax_modules_for_coloring",
-    "split_args", "package_root", "build_run_command", "AnsiParser", "parse_traceback_location",
+    "split_args", "package_root", "build_run_command", "strip_ansi", "AnsiStripper",
+    "parse_traceback_location", "format_transform_error", "error_location", "step_to_python", "step_ast",
+    "step_ast_from", "Step1Cache",
 ]
 
 UNTITLED = "<untitled>"
@@ -104,6 +109,11 @@ def _under(path: Optional[str], roots: Sequence[str]) -> bool:
     return any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
+# The worker process (syntax_import.idle.worker) keeps imported syntax modules: it is replaced by a
+# new process instead when they may have changed. In-process callers forget them after each step.
+FORGET_IMPORTED = True
+
+
 @contextlib.contextmanager
 def import_environment(extra_paths: Iterable[str] = (), script_dir: Optional[str] = None):
     """Temporarily put ``script_dir`` and then ``extra_paths`` in front of ``sys.path`` (the same
@@ -121,7 +131,7 @@ def import_environment(extra_paths: Iterable[str] = (), script_dir: Optional[str
         yield front
     finally:
         sys.path[:] = saved_path
-        roots = [_key(p) for p in front]
+        roots = [_key(p) for p in front] if FORGET_IMPORTED else []
         for name in set(sys.modules) - before:
             mod = sys.modules.get(name)
             if name == "syntax_import" or name.startswith("syntax_import."):
@@ -242,36 +252,87 @@ class AstComparison:
         return bool(self.hunks)
 
 
-def run_ast_stage(source: Union[str, bytes], filename: str = UNTITLED, extra_paths: Iterable[str] = (),
-                  include_attributes: bool = False) -> AstComparison:
-    """Step 2: re-run step 1, then compare ``ast.parse(new_text)`` with the tree produced by the
+def _clone(obj: Any, memo: Optional[Dict[int, Any]] = None) -> Any:
+    """Deep copy of the context that shares objects which cannot or must not be copied: modules,
+    functions, classes, and anything else that refuses to be copied. Containers are copied, so
+    mutations by ``ast_editor`` never reach the cached step-1 context (including ``__inject__``)."""
+    if memo is None:
+        memo = {}
+    if id(obj) in memo:
+        return memo[id(obj)]
+    if isinstance(obj, (types.ModuleType, types.FunctionType, types.BuiltinFunctionType, type)) \
+            or (callable(obj) and not isinstance(obj, (dict, list, tuple, set))):
+        return obj
+    if isinstance(obj, dict):
+        out: Any = {}
+        memo[id(obj)] = out
+        for k, v in obj.items():
+            out[_clone(k, memo)] = _clone(v, memo)
+        return out
+    if isinstance(obj, list):
+        out = []
+        memo[id(obj)] = out
+        out.extend(_clone(v, memo) for v in obj)
+        return out
+    if isinstance(obj, tuple):
+        items = [_clone(v, memo) for v in obj]
+        out = tuple(items) if type(obj) is tuple else type(obj)(*items)
+        memo[id(obj)] = out
+        return out
+    if isinstance(obj, (set, frozenset)):
+        out = type(obj)(_clone(v, memo) for v in obj)
+        memo[id(obj)] = out
+        return out
+    if isinstance(obj, (str, bytes, int, float, complex, bool, type(None))):
+        return obj
+    try:
+        out = copy.deepcopy(obj, memo)
+    except Exception:  # noqa: BLE001 - not copyable: share it
+        out = obj
+    memo[id(obj)] = out
+    return out
+
+
+def run_ast_stage(to_python: ToPythonResult, include_attributes: bool = False,
+                  extra_paths: Iterable[str] = ()) -> AstComparison:
+    """Step 2 on a step-1 result: compare ``ast.parse(new_text)`` with the tree produced by the
     syntax module's ``ast_editor`` (called with the context of the text stage, like
-    :func:`syntax_import.transform`). Positions of both trees refer to the "to python" code."""
-    source = core._decode(source)
-    with import_environment(extra_paths, _script_dir(filename)):
-        tp = _text_stage(source, filename)
-        if tp.parse_error is not None:
-            raise tp.mapped_parse_error or tp.parse_error
-        before = ast.parse(tp.new_text, "<to python>")
-        after = ast.parse(tp.new_text, "<to python>")
-        if tp.module is not None:
+    :func:`syntax_import.transform`). Positions of both trees refer to the "to python" code.
+
+    The tree given to ``ast_editor`` is freshly parsed and the context is a copy
+    (:func:`_clone`), so the cached step-1 result is never modified and repeated runs give the
+    same result. Raises the (mapped) parse error if step 1's ``ast.parse`` failed, and whatever
+    ``ast_editor`` raises."""
+    tp = to_python
+    filename, source = tp.filename, tp.source
+    if tp.parse_error is not None:
+        raise tp.mapped_parse_error or tp.parse_error
+    before = ast.parse(tp.new_text, "<to python>")
+    after = ast.parse(tp.new_text, "<to python>")
+    if tp.module is not None:
+        context = _clone(tp.context)
+        with import_environment(extra_paths, _script_dir(filename)):
             token = core._current.set(CurrentSource(filename, tp.module_name or "?"))
             try:
-                after = call_ast_editor(tp.module, after, tp.line_map, tp.context)
+                after = call_ast_editor(tp.module, after, tp.line_map, context)
             except SyntaxError as exc:
                 if exc.lineno:
-                    raise remap_syntax_error(exc, tp.line_map, core._lines(tp.new_text),
-                                             core._lines(source), filename) from None
+                    mapped = remap_syntax_error(exc, tp.line_map, core._lines(tp.new_text),
+                                                core._lines(source), filename)
+                    # the location in the to-python code, before it was mapped to the source
+                    mapped._tp_location = (exc.lineno, getattr(exc, "end_lineno", None))
+                    raise mapped from None
                 raise
             finally:
                 core._current.reset(token)
-            ast.fix_missing_locations(after)
+        ast.fix_missing_locations(after)
     cmp = AstComparison(tp, before, after, include_attributes)
     cmp.before_dump = dump_tree(before, include_attributes)
     cmp.after_dump = dump_tree(after, include_attributes)
     cmp.marks_before, cmp.marks_after, cmp.hunks = diff_marks(
         cmp.before_dump.splitlines(), cmp.after_dump.splitlines())
     return cmp
+
 
 
 # --------------------------------------------------------------------------- coloring
@@ -385,7 +446,8 @@ def build_colorizer_prog(spec: ColorizeSpec):
 
 
 def syntax_modules_for_coloring(source: str, filename: str = UNTITLED,
-                                extra_paths: Iterable[str] = ()) -> Tuple[Optional[str], List[Any], Optional[str]]:
+                                extra_paths: Iterable[str] = ()
+                                ) -> Tuple[Optional[str], List[Any], Optional[str]]:
     """Return ``(module name, [module], error)`` for the file's ``syntax import`` directive.
 
     The module is imported like the transform step would import it; failures are reported as a
@@ -427,13 +489,17 @@ def package_root() -> str:
 
 
 def build_run_command(path: str, argv: Sequence[str] = (), extra_paths: Iterable[str] = (),
-                      python: Optional[str] = None, color: bool = True,
+                      python: Optional[str] = None, color: bool = False,
                       base_env: Optional[Dict[str, str]] = None) -> Tuple[List[str], Dict[str, str], str]:
     """Return ``(cmd, env, cwd)`` to run ``path`` with ``python -m syntax_import``.
 
     ``sys.argv`` of the program is ``[path, *argv]``; ``PYTHONPATH`` gets ``extra_paths`` (after
     the script folder, which the CLI inserts itself) followed by the folder of this very
-    ``syntax_import`` package, so the subprocess uses the same version as the GUI."""
+    ``syntax_import`` package, so the subprocess uses the same version as the GUI.
+
+    The output goes to the IDLE Output pane, not to a terminal, so by default (``color=False``) the
+    child is started with ``--no-color`` and ``NO_COLOR=1`` / ``PYTHON_COLORS=0`` (and without
+    ``FORCE_COLOR``): its tracebacks and other output carry no ANSI escapes."""
     python = python or sys.executable
     if os.path.basename(python).lower() == "pythonw.exe":
         console = os.path.join(os.path.dirname(python), "python.exe")
@@ -453,68 +519,45 @@ def build_run_command(path: str, argv: Sequence[str] = (), extra_paths: Iterable
     env["PYTHONUNBUFFERED"] = "1"
     if color:
         env.setdefault("FORCE_COLOR", "1")
+    else:
+        env.pop("FORCE_COLOR", None)
+        env["NO_COLOR"] = "1"
+        env["PYTHON_COLORS"] = "0"
     return cmd, env, os.path.dirname(path)
 
 
 # --------------------------------------------------------------------------- output helpers
-_ANSI_RE = re.compile(r"\x1b\[([0-9;]*)([A-Za-z])")
-_COLORS = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+# ANSI escape sequences: CSI (ESC [ ... final byte), OSC (ESC ] ... BEL/ESC \), and simple ESC x
+_ANSI_SEQ_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 
 
-class AnsiParser:
-    """Incrementally split text containing ANSI SGR escapes into ``(text, tags)`` segments.
+def strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences (the Output pane shows plain text)."""
+    return _ANSI_SEQ_RE.sub("", text)
 
-    Tags are ``"ansi_bold"``, ``"ansi_<color>"`` and ``"ansi_bright_<color>"``; other escape
-    sequences are dropped. An incomplete escape at the end of a chunk is kept for the next one."""
+
+class AnsiStripper:
+    """Streaming version of :func:`strip_ansi`: an escape sequence split across chunks is held back
+    until it is complete (or until  :meth:`flush`)."""
 
     def __init__(self) -> None:
-        self.bold = False
-        self.fg: Optional[str] = None
         self._pending = ""
 
-    def _tags(self) -> Tuple[str, ...]:
-        tags = []
-        if self.bold:
-            tags.append("ansi_bold")
-        if self.fg:
-            tags.append(self.fg)
-        return tuple(tags)
-
-    def _apply(self, params: str) -> None:
-        codes = [int(c) if c.isdigit() else 0 for c in params.split(";")] if params else [0]
-        for c in codes:
-            if c == 0:
-                self.bold, self.fg = False, None
-            elif c == 1:
-                self.bold = True
-            elif c == 22:
-                self.bold = False
-            elif 30 <= c <= 37:
-                self.fg = "ansi_" + _COLORS[c - 30]
-            elif 90 <= c <= 97:
-                self.fg = "ansi_bright_" + _COLORS[c - 90]
-            elif c == 39:
-                self.fg = None
-
-    def feed(self, data: str) -> List[Tuple[str, Tuple[str, ...]]]:
+    def feed(self, data: str) -> str:
         data = self._pending + data
         self._pending = ""
         cut = data.rfind("\x1b")
-        if cut != -1 and not _ANSI_RE.match(data, cut):
+        if cut != -1:
             tail = data[cut:]
-            if len(tail) < 32 and re.fullmatch(r"\x1b(\[[0-9;]*)?", tail):
-                self._pending, data = tail, data[:cut]
-        out: List[Tuple[str, Tuple[str, ...]]] = []
-        pos = 0
-        for m in _ANSI_RE.finditer(data):
-            if m.start() > pos:
-                out.append((data[pos:m.start()], self._tags()))
-            if m.group(2) == "m":
-                self._apply(m.group(1))
-            pos = m.end()
-        if pos < len(data):
-            out.append((data[pos:], self._tags()))
-        return out
+            if len(tail) < 64 and _ANSI_SEQ_RE.fullmatch(tail) is None and not any(c in tail for c in "\n\r"):
+                # could be an unfinished escape sequence
+                if re.fullmatch(r"\x1b(\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?)?", tail):
+                    self._pending, data = tail, data[:cut]
+        return strip_ansi(data)
+
+    def flush(self) -> str:
+        out, self._pending = self._pending, ""
+        return strip_ansi(out)
 
 
 _TB_RE = re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+)')
@@ -526,3 +569,242 @@ def parse_traceback_location(line: str) -> Optional[Tuple[str, int]]:
     if not m:
         return None
     return m.group("file"), int(m.group("line"))
+
+
+
+# --------------------------------------------------------------------------- transformation errors
+def _traceback_kwargs() -> Dict[str, Any]:
+    # traceback formatting is never colorized here: the text is shown in a GUI pane. "colorize" only
+    # exists on Python 3.13+ (where it defaults to False anyway); older versions must not get it.
+    return {"colorize": False} if sys.version_info >= (3, 13) else {}
+
+
+def _display_syntax_error(exc: SyntaxError) -> SyntaxError:
+    """DirectiveError etc. are shown like a plain SyntaxError (same as the CLI)."""
+    if type(exc) is SyntaxError or isinstance(exc, IndentationError):
+        return exc
+    plain = SyntaxError(exc.msg, (exc.filename, exc.lineno, exc.offset, exc.text))
+    if hasattr(exc, "end_lineno"):
+        plain.end_lineno, plain.end_offset = exc.end_lineno, exc.end_offset  # type: ignore[attr-defined]
+    return plain
+
+
+@dataclass
+class StepError:
+    """A failed transformation step."""
+
+    step: str                      # "to python" or "AST"
+    stage: str                     # "directive", "syntax module", "text_editor", "ast.parse" or "ast_editor"
+    exception: BaseException
+    text: str                      # plain text report (no ANSI escapes)
+    filename: Optional[str] = None
+    lineno: Optional[int] = None   # line in the source file, if known
+    tp_lines: Tuple[int, ...] = ()      # step-2 error: lines of the to-python code (empty: unknown)
+    source_lines: Tuple[int, ...] = ()  # the same, mapped to all corresponding lines of the source
+
+
+def error_location(exc: BaseException, filename: str) -> Tuple[Optional[str], Optional[int]]:
+    """(filename, lineno) of a SyntaxError that refers to the edited file, else (None, None)."""
+    if isinstance(exc, SyntaxError) and exc.lineno and exc.filename in (None, filename, "<string>"):
+        return exc.filename, exc.lineno
+    return None, None
+
+
+def format_transform_error(exc: BaseException, step: str, stage: str, filename: str = UNTITLED) -> str:
+    """Plain-text report of a transformation error: step, stage, location, and the exception
+    formatted like a traceback but **without** ANSI colors."""
+    import traceback
+
+    lines = ["Transformation error in step %s (%s)" % (step, stage)]
+    if isinstance(exc, SyntaxError) and exc.lineno:
+        lines.append("Location: %s, line %s" % (exc.filename or filename, exc.lineno))
+    lines.append("")
+    shown = _display_syntax_error(exc) if isinstance(exc, SyntaxError) else exc
+    if isinstance(shown, SyntaxError):
+        parts = traceback.format_exception(type(shown), shown, None, **_traceback_kwargs())
+    else:
+        parts = traceback.format_exception(type(shown), shown, _strip_idle_frames(shown.__traceback__),
+                                           **_traceback_kwargs())
+    text = "\n".join(lines) + "".join(parts)
+    return strip_ansi(text).rstrip("\n") + "\n"
+
+
+_IDLE_FILES = {os.path.normcase(os.path.abspath(__file__))}
+
+
+def _strip_idle_frames(tb):
+    """Drop leading traceback frames that belong to this module (the GUI's own call path)."""
+    while tb is not None and os.path.normcase(os.path.abspath(tb.tb_frame.f_code.co_filename)) in _IDLE_FILES:
+        tb = tb.tb_next
+    return tb
+
+
+def _stage_of(exc: BaseException, default: str) -> str:
+    if isinstance(exc, core.DirectiveError):
+        return "directive"
+    if isinstance(exc, core.SyntaxModuleError):
+        return "syntax module"
+    return default
+
+
+def _make_error(exc: BaseException, step: str, stage: str, filename: str) -> StepError:
+    fn, ln = error_location(exc, filename)
+    return StepError(step, stage, exc, format_transform_error(exc, step, stage, filename), fn, ln)
+
+
+def step_to_python(source: Union[str, bytes], filename: str = UNTITLED,
+                   extra_paths: Iterable[str] = ()
+                   ) -> Tuple[Optional[ToPythonResult], Optional[StepError]]:
+    """Step 1 for the GUI: (result, None) on success, (result or None, error) on failure.
+    A failure of ast.parse on the produced code still returns the result (so it can be shown)."""
+    try:
+        res = run_text_stage(source, filename, extra_paths)
+    except Exception as exc:  # noqa: BLE001
+        return None, _make_error(exc, "to python", _stage_of(exc, "text_editor"), filename)
+    if res.parse_error is not None:
+        err = res.mapped_parse_error or res.parse_error
+        return res, _make_error(err, "to python", "ast.parse", filename)
+    return res, None
+
+
+def step_ast(source: Union[str, bytes], filename: str = UNTITLED, extra_paths: Iterable[str] = (),
+             include_attributes: bool = False) -> Tuple[Optional[AstComparison], Optional[StepError]]:
+    """Step 2 for the GUI without a cache: runs step 1, then step 2 on its result.
+    Returns (comparison, None) on success, (None, error) on failure; an error of step 1 keeps its
+    step-1 label."""
+    return step_ast_from(*step_to_python(source, filename, extra_paths), include_attributes=include_attributes,
+                         extra_paths=extra_paths)
+
+
+def _node_lines(node: Any) -> Optional[Tuple[int, int]]:
+    ln = getattr(node, "lineno", None)
+    if not isinstance(node, ast.AST) or not isinstance(ln, int) or ln < 1:
+        return None
+    end = getattr(node, "end_lineno", None)
+    return ln, (end if isinstance(end, int) and end >= ln else ln)
+
+
+def ast_error_location(exc: BaseException, tree: Optional[ast.AST]) -> Optional[Tuple[int, int]]:
+    """Best-effort location (first line, last line) of a step-2 (ast_editor) error, in lines of the
+    to-python code:
+
+    1. a SyntaxError with a line number: its lineno .. end_lineno;
+    2. otherwise the AST node the failing code was working on: in the deepest traceback frame that
+       belongs to code outside this package, a local named node (the usual name in visitors), else
+       any local that is an AST node with a line; frames are tried from the deepest one upwards;
+    3. otherwise None (no lines are marked).
+    """
+    tp_loc = getattr(exc, "_tp_location", None)
+    if tp_loc is not None:
+        ln, end = tp_loc
+        return ln, (end if isinstance(end, int) and end >= ln else ln)
+    if isinstance(exc, SyntaxError) and exc.lineno:
+        end = getattr(exc, "end_lineno", None)
+        return exc.lineno, (end if isinstance(end, int) and end >= exc.lineno else exc.lineno)
+    frames = []
+    tb = exc.__traceback__
+    while tb is not None:
+        frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    own = os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    for frame in reversed(frames):
+        fname = os.path.normcase(os.path.abspath(frame.f_code.co_filename))
+        if fname.startswith(own + os.sep):
+            continue
+        locs = frame.f_locals
+        found = _node_lines(locs.get("node"))
+        if found:
+            return found
+        for val in list(locs.values()):
+            found = _node_lines(val)
+            if found:
+                return found
+    return None
+
+
+def source_lines_for(tp: ToPythonResult, first: int, last: int) -> Tuple[int, ...]:
+    """All source lines that correspond to to-python lines first..last.
+
+    A to-python line maps to one source line, but neighbouring source lines may have been joined
+    into it (e.g. pipe continuation lines): the source lines of to-python line n are its mapped line
+    up to (not including) the mapped line of the next mapped to-python line."""
+    rows = dict(tp.mapping_rows())
+    n_src = len(core._lines(tp.source))
+    out = set()
+    mapped = sorted((n, o) for n, o in rows.items() if o is not None)
+    last_row = max(rows) if rows else 1
+    for n in range(max(1, first), last + 1):
+        o = rows.get(n)
+        if o is None:
+            o = tp.line_map.resolve(n)
+        nxt = [oo for nn, oo in mapped if nn > n and oo > o]
+        if nxt:
+            stop = min(nxt) - 1
+        elif n >= last_row:
+            stop = n_src
+        else:
+            stop = o
+        stop = max(stop, o)
+        out.update(range(o, min(stop, n_src) + 1))
+    return tuple(sorted(out))
+
+
+def step_ast_from(res: Optional[ToPythonResult], err: Optional[StepError], include_attributes: bool = False,
+                  extra_paths: Iterable[str] = ()
+                  ) -> Tuple[Optional[AstComparison], Optional[StepError]]:
+    """Step 2 on the outcome of step 1 (``(result, error)`` as returned by :func:`step_to_python`).
+
+    A step-1 error is returned unchanged (still labeled step 1 / its real stage)."""
+    if err is not None:
+        return None, err
+    assert res is not None
+    try:
+        return run_ast_stage(res, include_attributes=include_attributes, extra_paths=extra_paths), None
+    except Exception as exc:  # noqa: BLE001
+        err = _make_error(exc, "AST", "ast_editor", res.filename)
+        loc = ast_error_location(exc, None)
+        if loc is not None:
+            n_tp = max(1, len(res.new_text.splitlines()))
+            first = min(loc[0], n_tp)
+            last = min(max(loc[1], first), n_tp)
+            err.tp_lines = tuple(range(first, last + 1))
+            err.source_lines = source_lines_for(res, first, last)
+        return None, err
+
+
+# --------------------------------------------------------------------------- step-1 cache
+class Step1Cache:
+    """Caches the outcome of step 1 so that step 2 does not rerun it unless its inputs changed.
+
+    The key is: source text, filename, the extra sys.path folders (in order) and the file's folder.
+    Both successful results and step-1 errors are cached. Step 2 works on copies, so the cached
+    result is never modified. In the editor this cache lives in the worker process; a changed
+    syntax module is picked up because the editor replaces the worker (Clear cache, a change of
+    the edited file's code, or of the sys.path folders)."""
+
+    def __init__(self) -> None:
+        self.runs = 0                  # number of times step 1 was actually executed
+        self.hits = 0
+        self.invalidate()
+
+    def invalidate(self) -> None:
+        self._key: Optional[Tuple[Any, ...]] = None
+        self._value: Optional[Tuple[Optional[ToPythonResult], Optional[StepError]]] = None
+
+    @staticmethod
+    def _make_key(source: str, filename: str, extra_paths: Sequence[str]) -> Tuple[Any, ...]:
+        return (source, filename, tuple(_key(p) for p in extra_paths), _script_dir(filename))
+
+    def get(self, source: Union[str, bytes], filename: str = UNTITLED,
+            extra_paths: Iterable[str] = ()) -> Tuple[Optional[ToPythonResult], Optional[StepError]]:
+        """Return step 1's (result, error) for these inputs, computing it only if needed."""
+        source = core._decode(source)
+        extra = list(extra_paths)
+        key = self._make_key(source, filename, extra)
+        if self._value is not None and key == self._key:
+            self.hits += 1
+            return self._value
+        self._value = step_to_python(source, filename, extra)
+        self._key = key
+        self.runs += 1
+        return self._value

@@ -12,15 +12,47 @@ _INTERNAL_FILES = {os.path.abspath(getattr(m, "__file__", "") or "") for m in (c
 _INTERNAL_FILES.add(os.path.abspath(__file__))
 
 
-def _print_exception(exc: BaseException, colorize=True) -> None:
+def _stderr_can_colorize() -> bool:
+    """True if stderr is a terminal that understands ANSI colors (same rules as CPython's own
+    tracebacks: NO_COLOR / PYTHON_COLORS / FORCE_COLOR / TERM=dumb / tty check)."""
+    if sys.version_info < (3, 13):
+        return False   # no colored tracebacks before 3.13
+    try:
+        from _colorize import can_colorize
+        return bool(can_colorize(file=sys.stderr))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def use_colors(no_color_flag: bool = False) -> bool:
+    """Whether tracebacks should be colorized.
+
+    * never with --no-color (this also overrides FORCE_COLOR / PYTHON_COLORS=1);
+    * never when the environment asks for no colors (NO_COLOR, PYTHON_COLORS=0);
+    * otherwise when stderr is a color-capable terminal -- or when FORCE_COLOR / PYTHON_COLORS=1
+      explicitly asks for colors (e.g. output captured by a tool that understands ANSI colors).
+    Redirected, piped or GUI-captured output is not colorized by default."""
+    if no_color_flag:
+        return False
+    if os.environ.get("NO_COLOR") or os.environ.get("PYTHON_COLORS") == "0":
+        return False
+    if os.environ.get("FORCE_COLOR") or os.environ.get("PYTHON_COLORS") == "1":
+        return sys.version_info >= (3, 13)
+    return _stderr_can_colorize()
+
+
+def _colorize_kwargs(colorize: bool) -> dict:
+    # "colorize" is only accepted by traceback.print_exception() on Python 3.13+ (on 3.13 and 3.14 it
+    # is hidden behind **kwargs, on 3.15 print_exc() accepts it too); older versions must not get it.
+    return {"colorize": colorize} if sys.version_info >= (3, 13) else {}
+
+
+def _print_exception(exc: BaseException, colorize: bool = False) -> None:
     tb = exc.__traceback__
     # drop the leading frames that belong to syntax_import itself so the traceback starts at the user's script
     while tb is not None and os.path.abspath(tb.tb_frame.f_code.co_filename) in _INTERNAL_FILES:
         tb = tb.tb_next
-    colorize_kwargs = {}
-    if sys.version_info >= (3, 13):
-        colorize_kwargs["colorize"] = colorize
-    traceback.print_exception(type(exc), exc, tb, **colorize_kwargs)
+    traceback.print_exception(type(exc), exc, tb, **_colorize_kwargs(colorize))
 
 
 def main(argv=None) -> int:
@@ -35,12 +67,15 @@ def main(argv=None) -> int:
     parser.add_argument("--ext", action="append", default=None,
                         help="file extension recognized by the import hook (repeatable, default .spy)")
     parser.add_argument("--no-import-hook", action="store_true", help="do not install the import hook")
-    parser.add_argument("--no-color", action="store_true", help="print tracebacks without ANSI color codes")
+    parser.add_argument("--no-color", action="store_true",
+                        help="print tracebacks without ANSI color codes (by default colors are used only "
+                             "when stderr is a color terminal)")
     parser.add_argument("file", help="file to run")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the script")
     ns = parser.parse_args(argv)
 
     show = _SHOW_MODIFIED if ns.show_modified else _SHOW_ORIGINAL
+    colorize = use_colors(ns.no_color)
     path = ns.file
     if not ns.no_import_hook:
         importer.install_import_hook(tuple(ns.ext or importer.DEFAULT_EXTENSIONS), show=show)
@@ -64,10 +99,7 @@ def main(argv=None) -> int:
             if hasattr(exc, "end_lineno"):
                 plain.end_lineno, plain.end_offset = exc.end_lineno, exc.end_offset
             exc = plain
-        colorize_kwargs = {}
-        if sys.version_info >= (3, 13):
-            colorize_kwargs["colorize"] = not ns.no_color
-        traceback.print_exception(type(exc), exc, None, **colorize_kwargs)
+        traceback.print_exception(type(exc), exc, None, **_colorize_kwargs(colorize))
         return 1
     except SyntaxModuleError as exc:
         print("SyntaxModuleError: %s" % exc, file=sys.stderr)
@@ -85,7 +117,7 @@ def main(argv=None) -> int:
     except SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001  print the traceback and exit with 1, like python
-        _print_exception(exc, colorize=not ns.no_color)
+        _print_exception(exc, colorize=colorize)
         return 1
     return 0
 

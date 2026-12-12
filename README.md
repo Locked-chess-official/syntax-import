@@ -293,14 +293,13 @@ cannot be imported) are shown in the status bar and highlighted at the right lin
 
 **sys.path.** Folders can be added to `sys.path` on the *sys.path* tab (or *Options* menu) only by
 choosing them in the folder dialog; there is no free-text entry. They are used by all three steps:
-steps 1 and 2 import the syntax module with the file's folder followed by these folders in front
-of `sys.path` (modules imported from them are forgotten afterwards, so an edited syntax module is
-re-imported next time), and step 3 passes them in `PYTHONPATH` together with the folder of the
-`syntax_import` package the editor uses.
+the worker process (below) that runs steps 1 and 2 and the coloring has the file's folder followed
+by these folders in front of its `sys.path` (changing the list starts a new worker), and step 3
+passes them in `PYTHONPATH` together with the folder of the `syntax_import` package the editor uses.
 
-**Coloring with `colorize_pattern`.** The editor imports the module named by the directive and,
-if it exports `colorize_pattern(patterns, tags)` (section 2), calls it and joins the collected
-patterns **in front of** idlelib's own pattern, so extension rules win and everything else is
+**Coloring with `colorize_pattern`.** The worker process imports the module named by the
+directive and, if it exports `colorize_pattern(patterns, tags)` (section 2), calls it and sends the collected patterns and tags
+back as data; the editor compiles them and joins them **in front of** idlelib's own pattern, so extension rules win and everything else is
 colored exactly like IDLE. A group without a `tags` entry uses its own name as tag (as in
 idlelib). Tag names IDLE knows (`KEYWORD`, `BUILTIN`, `STRING`, `COMMENT`, `DEFINITION`, ...) use
 the theme's colors; any other tag name (e.g. `SYNTAX_EXT`) gets a color of its own. Group names that
@@ -311,7 +310,89 @@ module colors its sub-modules' syntax by calling their hooks (see `examples/comb
 color `|>` (`SYNTAX_EXT`) and `unless` (`KEYWORD`).
 
 The tkinter-free logic (steps, sys.path handling, argument splitting, pattern collection) is in
-`syntax_import.idle.model` and is covered by `tests/test_idle.py`.
+`syntax_import.idle.model`; the worker process and its protocol are `syntax_import.idle.worker`,
+`client` and `protocol`. They are covered by `tests/test_idle.py` and `tests/test_idle_worker.py`.
+
+**Traceback colors and the Output pane.** On Python 3.13+ the CLI passes `colorize` to
+`traceback.print_exception()` explicitly: `False` with `--no-color`, when `NO_COLOR` is set or
+`PYTHON_COLORS=0`; otherwise colors only if stderr is a color terminal (or `FORCE_COLOR` /
+`PYTHON_COLORS=1` asks for them). Redirected or piped output is therefore not colorized. (Before
+3.13 tracebacks are never colored, and `colorize` is not passed.) The editor starts the program
+with `--no-color`, `NO_COLOR=1` and `PYTHON_COLORS=0`, and the *3. Output* pane shows plain text:
+any ANSI escape sequence that still arrives (e.g. printed by the program itself) is removed. The
+line-mapped traceback and double-click-to-jump still work.
+
+**Read-only but copyable panes.** The lower display panes (To Python, its line-map column, both AST
+panes, Output, and the error pane) cannot be edited: typing, paste, cut, delete and undo are
+ignored. Text can still be selected, copied with Ctrl+C / Ctrl+Insert or the right-click menu
+(*Copy*, *Select All*), selected completely with Ctrl+A, and moved through with the keyboard.
+The stdin box of the Output tab stays editable. In the *3. Output* pane (everything a run prints to stdout and stderr, the run header and the exit
+status line), Copy (Ctrl+C, Ctrl+Insert, right-click *Copy*) copies the selection, or the whole output
+when nothing is selected; *Copy all output* (button next to the stdin box, or the right-click menu)
+always copies the whole output. A selection stays visible when the pane loses the keyboard focus, and
+is kept while new output is appended. Double-clicking a traceback line of the current file jumps to
+that line; on any other line a double-click selects the word as usual. Starting a run moves the
+keyboard focus to the Output pane. The window opens large enough for the whole toolbar (at least
+about 1200x800, at most 90% of the screen, centered) and cannot be made narrower than the toolbar.
+
+**Transformation errors.** When step 1 (directive, importing the syntax module, `text_editor`, or
+`ast.parse` of its result) or step 2 fails, the full error -- step and stage, location, exception
+type and message, and the traceback for non-syntax errors -- is shown as plain red text in a separate
+*Error* pane. That pane has no colorizer and never parses or colors its content; the text never
+contains ANSI escapes (`traceback.format_exception(..., colorize=False)` on 3.13+). By default the
+error pane replaces the lower notebook (the normal To Python / AST / Output / sys.path panes are
+hidden). *View > Errors hide the normal panes* turns this off: the error is then only announced by the
+enabled *Show error* button. Switch between the error view and the normal view with that button,
+*View > Show error view* or **F8**. A successful transformation clears the error and returns to the
+normal view. The error line in the source editor is still highlighted. Errors raised while the
+program runs (step 3) stay in the Output pane.
+
+**Step 2 fails although step 1 succeeded.** If `ast_editor` fails, the To Python view still gets
+the converted code (also when step 2 was started directly), and *To Python* (F6) or switching back to
+the normal view shows it, even if the error pane had hidden the normal panes. The lines of the error
+get a red background in the To Python pane, and **all** corresponding lines of the original source are
+highlighted in the editor with the usual error highlight (a to-python line can stand for several
+source lines, e.g. pipe continuation lines joined by `|>`). The location in the to-python code is
+found as follows: a `SyntaxError` raised by `ast_editor` uses its own `lineno .. end_lineno`
+(before it is mapped to the source); any other exception uses the AST node the failing code was
+working on -- in the deepest traceback frame outside `syntax_import`, a local named `node` if it
+is an AST node with a line, otherwise any local that is such a node; frames are tried from the
+deepest one upwards. If no location can be found, the code is shown without marks. These marks stay
+while *To Python* is clicked again for the unchanged text; they are removed by a successful step, by
+editing the source, by *Clear cache* and by replacing the text. Step-1 errors behave as before.
+
+**The worker process.** The editor itself never imports a syntax module. Steps 1 and 2 and the
+`colorize_pattern` collection run in one long-lived worker process
+(`python -m syntax_import.idle.worker`, same interpreter, with the file's folder, the extra
+`sys.path` folders and the editor's `syntax_import` in front of its `sys.path`). The editor talks to it
+over its stdin / stdout with length-prefixed JSON messages carrying request ids; whatever a syntax
+module prints is captured (`print()` output comes back with the response, everything else goes to
+the worker's stderr), so it never disturbs the channel. Results come back as plain data (code, line
+map, tree dumps, patterns), and errors keep their labels: step 1 (directive, syntax module,
+`text_editor`, `ast.parse`) or step 2 (`ast_editor`), formatted as plain text.
+
+The worker keeps the syntax modules it imported and its own step-1 cache: step 2 (F7) reuses the
+result of step 1 for the same text and file, and only runs step 1 again if they changed. Because
+`ast_editor` may modify the tree or the context, each step 2 gets a freshly parsed tree and a copy of
+the cached context (containers, including `context["__all__"]["__inject__"]`, are copied; modules,
+functions and classes are shared), so repeated step 2 runs give the same result. The editor replaces
+the worker by a new process (the old one is killed) instead of trying to un-import anything:
+
+* **Clear cache** (toolbar button, *Run > Clear cache*, **F9**): new worker, so every syntax module
+  is imported from disk again; the To Python / AST views and the error pane are cleared, the
+  coloring is refreshed and the status bar shows the new worker's process id;
+* **the edited file's code changed** since the worker last processed it (steps 1 and 2): the next
+  step starts a new worker first. Only the edited file is compared; a change of a syntax module's
+  own file is picked up by the next change of the edited file or by *Clear cache*. Coloring requests
+  while typing do not count as processing and do not restart the worker;
+* **the sys.path folders (or the file's folder) changed**;
+* **the worker crashed or hung**: a request that gets no answer within 30 seconds (10 for
+  coloring) kills the worker; the failure (with the worker's last stderr output) is shown in the
+  error pane as stage "worker", and the next request starts a new worker.
+
+The worker exits when its stdin is closed, so it never outlives the editor; closing the window
+stops it. Step 3 (Run) does not use the worker: it saves the file and runs
+`python -m syntax_import` in a new subprocess, which transforms the saved file from scratch.
 
 ## License
 

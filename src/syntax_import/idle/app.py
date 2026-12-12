@@ -2,7 +2,9 @@
 
 Layout: a source editor (idlelib's Percolator + a ColorDelegator extended with the syntax
 module's ``colorize_pattern``), a toolbar with the three steps and the argument line, and a
-notebook with the panes "1. To Python", "2. AST", "3. Output" and "sys.path".
+notebook with the panes "1. To Python", "2. AST", "3. Output" and "sys.path", plus a separate
+plain-red "Error" pane for failed transformations (it has no colorizer and never parses its text).
+The lower display panes are read-only but copyable (see :func:`make_readonly_copyable`).
 All non-GUI work is done by :mod:`syntax_import.idle.model`.
 """
 
@@ -13,7 +15,6 @@ import sys
 import threading
 import codecs
 import tkinter as tk
-import traceback
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
 
@@ -22,19 +23,19 @@ from idlelib.config import idleConf
 from idlelib.percolator import Percolator
 
 from . import model
+from .client import WorkerSession
+from .protocol import ErrorData
 
 TITLE = "syntax_import IDLE"
 # error highlight; not one of the colorizer's own tags, so recoloring does not remove it
 ERROR_TAG = "SI_ERROR"
+TP_AST_ERROR_TAG = "SI_TP_AST_ERROR"   # step-2 error lines in the To Python pane
 FILETYPES = [("Extended Python", "*.spy"), ("Python", "*.py *.pyw"), ("All files", "*")]
 
 # colors for tags introduced by colorize_pattern that IDLE's theme does not define
 EXTRA_TAG_COLORS = ["#b000b0", "#008080", "#b05a00", "#5050d0", "#a00030", "#307030"]
 DIFF_COLORS = {"changed": "#fff2a8", "removed": "#ffd0d0", "added": "#d0f5d0"}
-ANSI_COLORS = {
-    "black": "#000000", "red": "#c00000", "green": "#007000", "yellow": "#906000",
-    "blue": "#0030c0", "magenta": "#a000a0", "cyan": "#007080", "white": "#808080",
-}
+ERROR_FG = "#c00000"   # color of the text in the transformation-error pane
 
 
 class SyntaxColorDelegator(ColorDelegator):
@@ -86,6 +87,78 @@ def _scrolled_text(parent, **kw):
     return frame, text
 
 
+# keys that never modify text: navigation, selection, modifiers
+_NAV_KEYS = {
+    "Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next", "Begin",
+    "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Caps_Lock", "Num_Lock",
+    "Escape", "Tab", "ISO_Left_Tab", "Menu", "App",
+}
+_CTRL_ALLOWED = {"c", "a", "C", "A", "Insert"}   # copy / select all (upper case: Shift or Caps Lock)
+_CTRL_NAV = {"Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next"}
+
+
+def readonly_key_allowed(keysym: str, state: int) -> bool:
+    """Whether a key press may reach a read-only-but-copyable Text widget.
+
+    Navigation and selection keys are allowed, Ctrl+C / Ctrl+Insert (copy) and Ctrl+A (select all)
+    too; everything that would insert, delete, cut, paste or undo is blocked."""
+    ctrl = bool(state & 0x4)
+    alt = bool(state & (0x8 | 0x20000))
+    if ctrl:
+        return keysym in _CTRL_ALLOWED or keysym in _CTRL_NAV
+    if alt:
+        return keysym in _NAV_KEYS
+    if keysym in _NAV_KEYS or keysym in _CTRL_NAV or keysym.startswith("F"):
+        return True
+    return False
+
+
+def make_readonly_copyable(text: tk.Text) -> tk.Text:
+    """Make a Text widget read-only but copyable: the text stays selectable, Ctrl+C / right-click
+    Copy / Select All and keyboard navigation work, typing, paste, cut, delete and undo do not.
+
+    The widget keeps state "normal" (a "disabled" widget cannot take focus or move the cursor with
+    the keyboard); edits are blocked at the event level instead."""
+    text.configure(state="normal", undo=False, takefocus=1)
+
+    def on_key(event):
+        return None if readonly_key_allowed(event.keysym, event.state) else "break"
+
+    text.bind("<Key>", on_key)
+    for seq in ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<PasteSelection>>", "<Control-v>", "<Control-V>",
+                "<Control-x>", "<Control-X>", "<Shift-Insert>", "<Shift-Delete>", "<Control-z>", "<Control-Z>",
+                "<Control-y>", "<Button-2>"):
+        text.bind(seq, lambda e: "break")
+
+    menu = tk.Menu(text, tearoff=0)
+    menu.add_command(label="Copy", command=lambda: text.event_generate("<<Copy>>"))
+    menu.add_command(label="Select All", command=lambda: select_all(text))
+
+    def popup(event):
+        text.focus_set()
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    text.bind("<Button-3>", popup)
+    text._readonly_menu = menu  # type: ignore[attr-defined]  # keep a reference
+    # Tk 9 draws no selection in a Text that does not have the keyboard focus
+    # (inactiveselectbackground defaults to ""), so a selection vanishes as soon as focus moves
+    # elsewhere, e.g. to the editor. Keep it visible.
+    try:
+        text.configure(inactiveselectbackground=text.cget("selectbackground"))
+    except tk.TclError:   # Tk < 8.6.something has no such option
+        pass
+    return text
+
+
+def select_all(text: tk.Text) -> None:
+    text.tag_add("sel", "1.0", "end-1c")
+    text.mark_set("insert", "1.0")
+
+
 def _font(root):
     try:
         return idleConf.GetFont(root, "main", "EditorWindow")
@@ -102,7 +175,14 @@ class IdleApp:
         self.sys_path = model.SysPathEntries()
         self.proc: Optional[subprocess.Popen] = None
         self.out_queue: "queue.Queue" = queue.Queue()
-        self.ansi = {"stdout": model.AnsiParser(), "stderr": model.AnsiParser()}
+        self.strip_ansi = {"stdout": model.AnsiStripper(), "stderr": model.AnsiStripper()}
+        self.current_error: Optional[ErrorData] = None
+        # step 2 failed although step 1 succeeded: (source, step-2 error, to-python data)
+        self._ast_failure: Optional[tuple] = None
+        # syntax modules are imported and run only in this worker process, never in the GUI process
+        self.worker = WorkerSession()
+        self._color_generation = -1
+        self.error_view_shown = False
         self._color_key = None
         self._recolor_after = None
         self._poll_after = None
@@ -110,14 +190,16 @@ class IdleApp:
         self.include_attributes = tk.BooleanVar(value=False)
         self.args_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Ready")
+        self.auto_hide_var = tk.BooleanVar(value=True)     # errors hide the normal lower panes
+        self.error_view_var = tk.BooleanVar(value=False)   # the error pane is currently shown
         self.hunks: List = []
         self._hunk_index = -1
         font = _font(root)
 
         root.title(TITLE)
-        root.geometry("1100x800")
         self._build_menu()
         self._build_toolbar()
+        self._size_window()
 
         paned = ttk.PanedWindow(root, orient="vertical")
         paned.pack(fill="both", expand=True)
@@ -129,12 +211,15 @@ class IdleApp:
         self.colorizer = SyntaxColorDelegator()
         self.percolator.insertfilter(self.colorizer)
 
-        self.notebook = ttk.Notebook(paned)
-        paned.add(self.notebook, weight=2)
+        self.lower = ttk.Frame(paned)
+        paned.add(self.lower, weight=2)
+        self.notebook = ttk.Notebook(self.lower)
+        self.notebook.pack(fill="both", expand=True)
         self._build_to_python_tab(font)
         self._build_ast_tab(font)
         self._build_output_tab(font)
         self._build_syspath_tab()
+        self._build_error_pane(font)
 
         ttk.Label(root, textvariable=self.status_var, anchor="w", relief="sunken").pack(fill="x", side="bottom")
         self._bind_keys()
@@ -143,6 +228,21 @@ class IdleApp:
             self.open_path(path)
         else:
             self._update_title()
+
+    def _size_window(self) -> None:
+        """Initial size: large enough for the whole toolbar (every button and the argv box), about
+        1200x800, but at most 90% of the screen, centered. The minimum size keeps the toolbar
+        from being squeezed out of the window."""
+        root = self.root
+        root.update_idletasks()
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        need_w = self.toolbar.winfo_reqwidth() + 16
+        w = min(max(1200, need_w), int(sw * 0.9))
+        h = min(800, int(sh * 0.9))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 3)
+        root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        root.minsize(min(need_w, int(sw * 0.9)), min(480, int(sh * 0.9)))
 
     # ------------------------------------------------------------------ construction
     def _build_menu(self):
@@ -160,16 +260,25 @@ class IdleApp:
         r.add_command(label="2. AST", accelerator="F7", command=self.step_ast)
         r.add_command(label="3. Run", accelerator="F5", command=self.step_run)
         r.add_command(label="Stop", command=self.stop)
+        r.add_separator()
+        r.add_command(label="Clear cache", accelerator="F9", command=self.clear_cache)
         menubar.add_cascade(label="Run", menu=r)
         o = tk.Menu(menubar, tearoff=0)
         o.add_command(label="Add sys.path folder...", command=self.add_sys_path)
         o.add_command(label="Show sys.path list", command=lambda: self.notebook.select(self.syspath_tab))
         menubar.add_cascade(label="Options", menu=o)
+        v = tk.Menu(menubar, tearoff=0)
+        v.add_checkbutton(label="Show error view", accelerator="F8", variable=self.error_view_var,
+                          command=self.toggle_error_view)
+        v.add_checkbutton(label="Errors hide the normal panes", variable=self.auto_hide_var)
+        menubar.add_cascade(label="View", menu=v)
+        self.view_menu = v
         self.root.configure(menu=menubar)
 
     def _build_toolbar(self):
         bar = ttk.Frame(self.root, padding=(4, 4))
         bar.pack(fill="x")
+        self.toolbar = bar
         ttk.Button(bar, text="1. To Python", command=self.step_to_python).pack(side="left")
         ttk.Button(bar, text="2. AST", command=self.step_ast).pack(side="left", padx=(4, 0))
         ttk.Button(bar, text="3. Run", command=self.step_run).pack(side="left", padx=(4, 0))
@@ -178,10 +287,13 @@ class IdleApp:
         self.args_entry = ttk.Entry(bar, textvariable=self.args_var, width=50)
         self.args_entry.pack(side="left", fill="x", expand=True, padx=(4, 12))
         ttk.Button(bar, text="Add sys.path folder...", command=self.add_sys_path).pack(side="left")
+        self.error_button = ttk.Button(bar, text="Show error", command=self.toggle_error_view, state="disabled")
+        self.error_button.pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Clear cache", command=self.clear_cache).pack(side="left", padx=(8, 0))
 
     def _readonly_text(self, parent, font):
         frame, text = _scrolled_text(parent, font=font)
-        text.configure(state="disabled")
+        make_readonly_copyable(text)
         return frame, text
 
     def _build_to_python_tab(self, font):
@@ -191,8 +303,8 @@ class IdleApp:
         self.tp_info.pack(fill="x")
         body = ttk.Frame(tab)
         body.pack(fill="both", expand=True)
-        self.tp_gutter = tk.Text(body, width=11, font=font, state="disabled", background="#f0f0f0",
-                                 takefocus=0, wrap="none")
+        self.tp_gutter = tk.Text(body, width=11, font=font, background="#f0f0f0", wrap="none")
+        make_readonly_copyable(self.tp_gutter)
         self.tp_text = tk.Text(body, wrap="none", font=font)
         ys = ttk.Scrollbar(body, orient="vertical", command=self._tp_yview)
         xs = ttk.Scrollbar(body, orient="horizontal", command=self.tp_text.xview)
@@ -207,8 +319,12 @@ class IdleApp:
         color_config(self.tp_text)
         self._config_error_tag(self.tp_text)
         # plain Python coloring of the running version, exactly idlelib's colorizer
-        Percolator(self.tp_text).insertfilter(ColorDelegator())
-        self.tp_text.configure(state="disabled")
+        self.tp_text.tag_configure(TP_AST_ERROR_TAG, background=self.TP_ERROR_BG)
+        self.tp_text.tag_raise(TP_AST_ERROR_TAG)
+        self.tp_text.tag_raise("sel")          # a selection stays visible over the red lines
+        self.tp_percolator = Percolator(self.tp_text)
+        self.tp_percolator.insertfilter(ColorDelegator())
+        make_readonly_copyable(self.tp_text)
 
     @staticmethod
     def _config_error_tag(text):
@@ -260,12 +376,10 @@ class IdleApp:
             except Exception:  # noqa: BLE001
                 pass
         self.out_text.tag_configure("info", foreground="#606060")
-        self.out_text.tag_configure("ansi_bold", font=(font[0], font[1], "bold") if isinstance(font, tuple) else None)
-        for color, value in ANSI_COLORS.items():
-            self.out_text.tag_configure("ansi_" + color, foreground=value)
-            self.out_text.tag_configure("ansi_bright_" + color, foreground=value)
-        for tag in ["ansi_" + c for c in ANSI_COLORS] + ["ansi_bright_" + c for c in ANSI_COLORS]:
-            self.out_text.tag_raise(tag)
+        # IDLE's stdout/stderr highlights set a background (#ffffff), and these tags are above the
+        # "sel" tag, so they painted over the selection: a drag selected the text (sel was set) but
+        # nothing was highlighted on stdout / stderr / traceback lines. Keep "sel" on top.
+        self.out_text.tag_raise("sel")
         self.out_text.bind("<Double-Button-1>", self._goto_traceback_line)
         row = ttk.Frame(tab)
         row.pack(fill="x")
@@ -275,6 +389,126 @@ class IdleApp:
         entry.pack(side="left", fill="x", expand=True)
         entry.bind("<Return>", lambda e: self.send_stdin())
         ttk.Button(row, text="Send line", command=self.send_stdin).pack(side="left")
+        ttk.Button(row, text="Copy all output", command=self.copy_all_output).pack(side="left", padx=(8, 0))
+        out = self.out_text
+        # Copy with nothing selected copies the whole output (stdout + stderr, in order)
+        out.bind("<<Copy>>", self._copy_output)
+        for seq in ("<Control-c>", "<Control-C>", "<Control-Shift-C>", "<Control-Insert>"):
+            out.bind(seq, self._copy_output)
+        menu = out._readonly_menu
+        menu.add_command(label="Copy all output", command=self.copy_all_output)
+
+    def _build_error_pane(self, font):
+        """A dedicated pane for transformation errors: plain red text, no colorizer / Percolator,
+        nothing ever parses or colors its content. Read-only but copyable."""
+        pane = ttk.Frame(self.lower)
+        self.error_pane = pane
+        top = ttk.Frame(pane)
+        top.pack(fill="x")
+        self.error_title = ttk.Label(top, text="Transformation error", foreground=ERROR_FG)
+        self.error_title.pack(side="left")
+        ttk.Button(top, text="Back to normal view (F8)", command=self.show_normal_view).pack(side="right")
+        sf, self.error_text = self._readonly_text(pane, font)
+        sf.pack(fill="both", expand=True)
+        self.error_text.configure(foreground=ERROR_FG, wrap="word")
+
+    # ------------------------------------------------------------------ error view
+    def _set_error_view(self, show: bool) -> None:
+        if show:
+            self.notebook.pack_forget()
+            self.error_pane.pack(fill="both", expand=True)
+        else:
+            self.error_pane.pack_forget()
+            self.notebook.pack(fill="both", expand=True)
+        self.error_view_shown = show
+        self.error_view_var.set(show)
+        self.error_button.configure(text="Show normal view" if show else "Show error")
+
+    def show_error_view(self) -> None:
+        if self.current_error is not None:
+            self._set_error_view(True)
+
+    def show_normal_view(self) -> None:
+        self._set_error_view(False)
+
+    def toggle_error_view(self):
+        if self.error_view_shown:
+            self.show_normal_view()
+        elif self.current_error is not None:
+            self.show_error_view()
+        else:
+            self.error_view_var.set(False)
+            self.status_var.set("no transformation error to show")
+        return "break"
+
+    # ------------------------------------------------------------------ step-2 failure marks
+    TP_ERROR_BG = "#ffb3b3"
+
+    def _pending_ast_failure(self):
+        """The remembered step-2 failure if it belongs to the current editor text, else None."""
+        if self._ast_failure is not None and self._ast_failure[0] == self.source():
+            return self._ast_failure
+        return None
+
+    @staticmethod
+    def _mark_lines(widget: tk.Text, lines, tag: str = ERROR_TAG) -> None:
+        for ln in lines:
+            widget.tag_add(tag, "%d.0" % ln, "%d.0 lineend+1c" % ln)
+
+    def _show_to_python_code(self, res, mark_lines=()) -> None:
+        self._set_text(self.tp_text, res.new_text)
+        self._set_text(self.tp_gutter, "\n".join("%4d <- %s" % (n, "" if o is None else o)
+                                                 for n, o in res.mapping_rows()))
+        self.tp_text.tag_remove(ERROR_TAG, "1.0", "end")
+        self.tp_text.tag_remove(TP_AST_ERROR_TAG, "1.0", "end")
+        self._mark_lines(self.tp_text, mark_lines, TP_AST_ERROR_TAG)
+        if mark_lines:
+            self.tp_text.see("%d.0" % mark_lines[0])
+
+    def _remember_ast_failure(self, err: ErrorData) -> None:
+        """Step 2 failed after step 1 succeeded: keep the converted code and mark the error lines."""
+        tp = err.to_python
+        if err.step != "AST" or tp is None:
+            self._forget_ast_failure()
+            return
+        self._ast_failure = (self.source(), err, tp)
+        self._show_to_python_code(tp, err.tp_lines)
+        self.tp_info.configure(text="step 2 (AST) failed" + (
+            " - marked: to-python line(s) %s" % ", ".join(map(str, err.tp_lines)) if err.tp_lines else ""))
+        if err.source_lines:
+            self.text.tag_remove(ERROR_TAG, "1.0", "end")
+            self._mark_lines(self.text, err.source_lines)
+
+    def _report_error(self, err: ErrorData) -> str:
+        """Show a transformation error in the error pane (and highlight its line in the editor)."""
+        self.current_error = err
+        self._set_text(self.error_text, err.text)
+        self.error_title.configure(text="Transformation error in step %s (%s)" % (err.step, err.stage))
+        self.error_button.configure(state="normal")
+        self.text.tag_remove(ERROR_TAG, "1.0", "end")
+        if err.lineno:
+            self.text.tag_add(ERROR_TAG, "%d.0" % err.lineno, "%d.0 lineend+1c" % err.lineno)
+            self.text.see("%d.0" % err.lineno)
+        msg = "%s: %s" % (err.exc_type, err.message)
+        if err.lineno:
+            msg += " (line %d)" % err.lineno
+        self.status_var.set("step %s failed - %s" % ("1 (to python)" if err.step == "to python" else "2 (AST)", msg))
+        if self.auto_hide_var.get():
+            self._set_error_view(True)
+        else:
+            # keep the normal panes; the error is one click (or F8) away
+            self.error_button.configure(text="Show error")
+        return msg
+
+    def _clear_error(self) -> None:
+        """A successful transformation clears the error and returns to the normal view."""
+        self.current_error = None
+        self._set_text(self.error_text, "")
+        self.error_title.configure(text="Transformation error")
+        self.error_button.configure(state="disabled", text="Show error")
+        if self.error_view_shown:
+            self._set_error_view(False)
+        self.text.tag_remove(ERROR_TAG, "1.0", "end")
 
     def _build_syspath_tab(self):
         tab = ttk.Frame(self.notebook, padding=4)
@@ -300,6 +534,8 @@ class IdleApp:
         r.bind("<F5>", lambda e: self.step_run())
         r.bind("<F6>", lambda e: self.step_to_python())
         r.bind("<F7>", lambda e: self.step_ast())
+        r.bind("<F8>", lambda e: self.toggle_error_view())
+        r.bind("<F9>", lambda e: (self.clear_cache(), "break")[1])
         self.text.bind("<Tab>", self._tab)
         self.text.bind("<Return>", self._newline)
         self.text.bind("<<Modified>>", self._on_modified)
@@ -329,6 +565,17 @@ class IdleApp:
 
     def _on_modified(self, event=None):
         self._update_title()
+        if self.text.edit_modified() and self._ast_failure is not None and self._ast_failure[0] != self.source():
+            self._forget_ast_failure()
+
+    def _forget_ast_failure(self) -> None:
+        """Drop the remembered step-2 failure and the lines it marked."""
+        err = self._ast_failure[1] if self._ast_failure is not None else None
+        self._ast_failure = None
+        self.tp_text.tag_remove(TP_AST_ERROR_TAG, "1.0", "end")
+        if err is not None and err.source_lines:
+            for ln in err.source_lines:
+                self.text.tag_remove(ERROR_TAG, "%d.0" % ln, "%d.0 lineend+1c" % ln)
 
     def source(self) -> str:
         return self.text.get("1.0", "end-1c")
@@ -341,6 +588,7 @@ class IdleApp:
         self.text.insert("1.0", text)
         self.text.edit_reset()
         self.text.edit_modified(False)
+        self._forget_ast_failure()
         self.text.tag_remove(ERROR_TAG, "1.0", "end")
         self.update_coloring(force=True)
         self._update_title()
@@ -363,11 +611,16 @@ class IdleApp:
         except Exception:  # noqa: BLE001
             name = None
         key = (name, tuple(self.sys_path))
-        if key == self._color_key and not force:
+        if key == self._color_key and self._color_generation == self.worker.generation and not force:
             return
         self._color_key = key
-        _, mods, err = model.syntax_modules_for_coloring(src, self.filename(), self.sys_path)
-        spec = model.collect_colorize_patterns(mods)
+        if name is None:
+            spec, err = model.ColorizeSpec(), None       # plain Python: no worker needed
+        else:
+            # the worker imports the module and calls colorize_pattern; we get the patterns as data
+            base_groups = list(model._base_prog()[0].groupindex)
+            _, spec, err = self.worker.coloring(src, self.filename(), self.sys_path.entries, base_groups)
+        self._color_generation = self.worker.generation
         self.colorizer.set_spec(spec)
         if err:
             self.status_var.set("coloring: %s" % err)
@@ -432,7 +685,9 @@ class IdleApp:
         self.path_list.delete(0, "end")
         for p in self.sys_path:
             self.path_list.insert("end", p)
-        self.update_coloring()
+        if self.worker.worker is not None:
+            self.worker.restart("sys.path folders changed", self.filename(), self.sys_path.entries)
+        self.update_coloring(force=True)
 
     def add_sys_path(self):
         """The only way to add an entry: pick a folder in the file explorer dialog."""
@@ -458,51 +713,76 @@ class IdleApp:
             self._refresh_paths()
             self.path_list.selection_set(new)
 
-    # ------------------------------------------------------------------ steps
-    def _show_error(self, exc: BaseException, where: str) -> None:
-        self.text.tag_remove(ERROR_TAG, "1.0", "end")
-        if isinstance(exc, SyntaxError) and exc.lineno and (exc.filename in (None, self.filename())):
-            self.text.tag_add(ERROR_TAG, "%d.0" % exc.lineno, "%d.0 lineend+1c" % exc.lineno)
-            self.text.see("%d.0" % exc.lineno)
-            msg = "%s: %s (line %d)" % (type(exc).__name__, exc.msg, exc.lineno)
-        else:
-            msg = "%s: %s" % (type(exc).__name__, exc)
-        self.status_var.set("%s failed - %s" % (where, msg))
-        return msg
+    def clear_cache(self) -> Optional[int]:
+        """Clear cache (toolbar button, Run menu, F9): stop the worker process and start a new one,
+        so every syntax module is imported from disk again and the worker's step-1 cache is empty.
+        The To Python / AST views and the error pane are cleared, and the coloring is refreshed.
+        Returns the new worker's process id."""
+        self.worker.clear(self.filename(), self.sys_path.entries)
+        for t in (self.tp_text, self.tp_gutter, *self.ast_texts):
+            self._set_text(t, "")
+        self.tp_info.configure(text="cache cleared - run step 1 again")
+        self.ast_info.configure(text="cache cleared - run step 2 again")
+        self.hunks, self._hunk_index = [], -1
+        self._forget_ast_failure()
+        self.tp_text.tag_remove(ERROR_TAG, "1.0", "end")
+        self._clear_error()
+        self.update_coloring(force=True)
+        self.status_var.set("cache cleared: new worker process (pid %s)" % self.worker.pid)
+        return self.worker.pid
 
+    def _after_worker_request(self) -> None:
+        """A step may have replaced the worker (changed code, crash): recolor with the new one."""
+        if self._color_generation != self.worker.generation:
+            self.update_coloring(force=True)
+
+    # ------------------------------------------------------------------ steps
     @staticmethod
     def _set_text(widget: tk.Text, content: str) -> None:
-        widget.configure(state="normal")
         widget.delete("1.0", "end")
         widget.insert("1.0", content)
-        widget.configure(state="disabled")
 
     def step_to_python(self):
         """Step 1: show the Python code produced by the syntax module's text_editor."""
         self.notebook.select(0)
-        self.text.tag_remove(ERROR_TAG, "1.0", "end")
-        try:
-            res = model.run_text_stage(self.source(), self.filename(), self.sys_path)
-        except Exception as exc:  # noqa: BLE001
-            msg = self._show_error(exc, "to python")
+        res, err = self.worker.step_to_python(self.source(), self.filename(), self.sys_path.entries)
+        self._after_worker_request()
+        pending = self._pending_ast_failure()
+        if err is not None:
+            self._forget_ast_failure()
+            msg = self._report_error(err)
             self.tp_info.configure(text=msg)
-            self._set_text(self.tp_text, "".join(traceback.format_exception_only(type(exc), exc)))
-            self._set_text(self.tp_gutter, "")
-            return None
+            if res is None:
+                self._set_text(self.tp_text, "")
+                self._set_text(self.tp_gutter, "")
+                return None
+            # ast.parse of the produced code failed: still show the produced code below
+        elif pending is not None:
+            # step 2 failed earlier for this text: keep showing that error and its marks
+            err2 = pending[1]
+            self._show_to_python_code(res, err2.tp_lines)
+            self.text.tag_remove(ERROR_TAG, "1.0", "end")
+            self._mark_lines(self.text, err2.source_lines)
+            self.show_normal_view()
+            self.notebook.select(0)
+            self.tp_info.configure(text="step 2 (AST) failed" + (
+                " - marked: to-python line(s) %s" % ", ".join(map(str, err2.tp_lines)) if err2.tp_lines else ""))
+            return res
+        else:
+            self._forget_ast_failure()
+            self._clear_error()
         self._set_text(self.tp_text, res.new_text)
         self._set_text(self.tp_gutter, "\n".join("%4d <- %s" % (n, "" if o is None else o)
                                                  for n, o in res.mapping_rows()))
-        info = ("no syntax import: plain Python" if res.directive is None else
+        info = ("no syntax import: plain Python" if not res.has_directive else
                 "text_editor of %s; left column: to-python line <- original line" % res.module_name)
         self.tp_text.tag_remove(ERROR_TAG, "1.0", "end")
-        if res.parse_error is not None:
-            err = res.parse_error
-            info += " | ast.parse failed: %s (to-python line %s)" % (err.msg, err.lineno)
-            if err.lineno:
-                self.tp_text.tag_add(ERROR_TAG, "%d.0" % err.lineno, "%d.0 lineend+1c" % err.lineno)
-                self.tp_text.see("%d.0" % err.lineno)
-            if res.mapped_parse_error is not None:
-                self._show_error(res.mapped_parse_error, "ast.parse")
+        if res.parse_error_msg is not None:
+            lineno = res.parse_error_lineno
+            info += " | ast.parse failed: %s (to-python line %s)" % (res.parse_error_msg, lineno)
+            if lineno:
+                self.tp_text.tag_add(ERROR_TAG, "%d.0" % lineno, "%d.0 lineend+1c" % lineno)
+                self.tp_text.see("%d.0" % lineno)
         else:
             self.status_var.set("to python: %d lines" % len(res.new_text.splitlines()))
         self.tp_info.configure(text=info)
@@ -511,28 +791,30 @@ class IdleApp:
     def step_ast(self):
         """Step 2: ast.parse(to-python code) next to the tree after ast_editor."""
         self.notebook.select(1)
-        self.text.tag_remove(ERROR_TAG, "1.0", "end")
-        try:
-            cmp = model.run_ast_stage(self.source(), self.filename(), self.sys_path,
-                                      include_attributes=self.include_attributes.get())
-        except Exception as exc:  # noqa: BLE001
-            msg = self._show_error(exc, "AST")
+        cmp, err = self.worker.step_ast(self.source(), self.filename(), self.sys_path.entries,
+                                        include_attributes=self.include_attributes.get())
+        self._after_worker_request()
+        if err is not None:
+            msg = self._report_error(err)
             self.ast_info.configure(text=msg)
             for t in self.ast_texts:
                 self._set_text(t, "")
+            self._remember_ast_failure(err)
             return None
+        self._forget_ast_failure()
+        self._clear_error()
         for t, dump, marks in ((self.ast_texts[0], cmp.before_dump, cmp.marks_before),
                                (self.ast_texts[1], cmp.after_dump, cmp.marks_after)):
             self._set_text(t, dump)
             for line, kind in marks.items():
                 t.tag_add(kind, "%d.0" % line, "%d.0 lineend+1c" % line)
         self.hunks, self._hunk_index = cmp.hunks, -1
-        if cmp.to_python.module is None:
+        if cmp.module_name is None:
             text = "no syntax import: nothing to compare"
         elif cmp.changed:
-            text = "ast_editor of %s changed the tree (%d difference(s))" % (cmp.to_python.module_name, len(cmp.hunks))
+            text = "ast_editor of %s changed the tree (%d difference(s))" % (cmp.module_name, len(cmp.hunks))
         else:
-            text = "ast_editor of %s left the tree unchanged" % cmp.to_python.module_name
+            text = "ast_editor of %s left the tree unchanged" % cmp.module_name
         self.ast_info.configure(text=text)
         self.status_var.set(text)
         return cmp
@@ -548,15 +830,40 @@ class IdleApp:
             t.see("%d.0" % line)
 
     # ------------------------------------------------------------------ step 3: run
-    def _append_output(self, data: str, stream: str) -> None:
-        self.out_text.configure(state="normal")
-        if stream == "info":
-            self.out_text.insert("end", data, ("info",))
+    def output_text_content(self) -> str:
+        """Everything shown in the Output pane: the run header, stdout and stderr in the order it
+        arrived, echoed stdin lines and the exit status line."""
+        return self.out_text.get("1.0", "end-1c")
+
+    def copy_all_output(self) -> str:
+        """Put the whole output on the clipboard. Returns the copied text."""
+        text = self.output_text_content()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status_var.set("copied all output (%d characters)" % len(text))
+        return text
+
+    def _copy_output(self, event=None):
+        """Ctrl+C / Ctrl+Insert / menu Copy in the Output pane: the selection, or the whole output
+        when nothing is selected."""
+        try:
+            selected = self.out_text.get("sel.first", "sel.last")
+        except tk.TclError:
+            selected = ""
+        if selected:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(selected)
+            self.status_var.set("copied %d characters" % len(selected))
         else:
-            for chunk, tags in self.ansi[stream].feed(data):
-                self.out_text.insert("end", chunk, (stream,) + tags)
+            self.copy_all_output()
+        return "break"
+
+    def _append_output(self, data: str, stream: str) -> None:
+        """Append plain text (ANSI escapes removed) to the Output pane."""
+        if stream != "info":
+            data = self.strip_ansi[stream].feed(data)
+        self.out_text.insert("end", data, (stream,))
         self.out_text.see("end")
-        self.out_text.configure(state="disabled")
 
     def step_run(self):
         """Step 3: save, then run the file in a subprocess (python -m syntax_import)."""
@@ -578,8 +885,10 @@ class IdleApp:
             return
         cmd, env, cwd = model.build_run_command(self.path, argv, self.sys_path)
         self.notebook.select(self.output_tab)
-        self.ansi = {"stdout": model.AnsiParser(), "stderr": model.AnsiParser()}
+        self.strip_ansi = {"stdout": model.AnsiStripper(), "stderr": model.AnsiStripper()}
+        self.out_text.focus_set()   # so that Ctrl+C / Ctrl+A act on the output, not on the editor
         self._closed_streams = 0
+        self.show_normal_view()   # the run output lives in the normal view
         self._append_output("\n=============== RUN %s  sys.argv[1:] = %r ===============\n"
                             % (self.path, argv), "info")
         try:
@@ -627,6 +936,12 @@ class IdleApp:
         self._closed_streams += done
         if self._closed_streams >= 2 and proc.poll() is not None:
             self._closed_streams = 0
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             self._append_output("\n[process exited with code %s]\n" % proc.returncode, "info")
             self.status_var.set("finished with exit code %s" % proc.returncode)
             self.proc = None
@@ -670,9 +985,19 @@ class IdleApp:
         self.destroy()
 
     def destroy(self):
-        """Stop the program (if any), cancel timers and destroy the window without asking."""
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.kill()
+        """Stop the program (if any) and the worker process, cancel timers and destroy the window
+        without asking."""
+        self.worker.close()
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         for after in (self._poll_after, self._recolor_after):
             if after is not None:
                 try:
