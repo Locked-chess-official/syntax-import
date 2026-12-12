@@ -14,8 +14,6 @@ ENV_VAR = "SYNTAX_IMPORT_STRICT_SKIPS"
 ALLOWED = [
     (re.compile(r"no colored tracebacks before 3\.13"), lambda: sys.version_info < (3, 13),
      "the feature does not exist before Python 3.13"),
-    (re.compile(r"screen \d+x\d+ is too small for the whole toolbar"), lambda: not sys.platform.startswith("linux"),
-     "Windows/macOS runners have a fixed 1024x768 screen; Linux (Xvfb 1920x1080) must run the test"),
 ]
 
 

@@ -12,8 +12,7 @@ name: Tests
 # SYNTAX_IMPORT_STRICT_SKIPS=1: every skip that is not on the allowlist in tests/skip_policy.py
 # is a failure (Tk / tkinter / idlelib not available, no display, ...), in every job, so a broken
 # environment can never make tests silently disappear. The allowed skips (a feature that does not
-# exist before Python 3.13; the toolbar test on the fixed 1024x768 screen of Windows/macOS runners)
-# are listed in the job summary.
+# exist before Python 3.13) is listed in the job summary.
 
 on:
   push:
@@ -143,8 +142,8 @@ jobs:
           fi
 
       # The GUI tests skip themselves when Tk does not work; with SYNTAX_IMPORT_STRICT_SKIPS that is a
-      # failure. The toolbar test also skips itself on a screen that is too small (1024x768 on the
-      # Windows and macOS runners); that skip is allowed there, not on Linux (Xvfb is 1920x1080).
+      # failure. The toolbar fits the 1024x768 screen of the Windows and macOS runners, so no screen-size
+      # skip is allowed any more.
       - name: Run GUI tests on a virtual display (failed tests are rerun once)
         if: runner.os == 'Linux'
         timeout-minutes: 20

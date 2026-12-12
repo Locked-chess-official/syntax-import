@@ -286,7 +286,7 @@ three steps, available from the toolbar and the *Run* menu:
 | --- | --- | --- |
 | 1. To Python | F6 | the code produced by the syntax module's `text_editor` (directive blanked), colored with **plain** `idlelib.colorizer` for the running Python version; a left column maps every line to the original line. If `ast.parse` fails on it, the line is highlighted in both views. |
 | 2. AST | F7 | side by side: `ast.parse(<to-python code>)` and the tree after the module's `ast_editor` (same context as the text stage, like `transform`), as `ast.dump(indent=2)`; changed / removed / added lines are highlighted, *Next difference* jumps between them; optional line/column attributes. |
-| 3. Run | F5 | saves the file, then runs `python -m syntax_import <file> <args>` in a subprocess (like IDLE runs code in a separate process). `sys.argv[1:]` comes from the toolbar entry (split like a shell; on Windows backslashes are literal). stdout/stderr, including the line-mapped and colored tracebacks of the CLI, appear in the *Output* pane; double-click a traceback line to jump to it; a line can be sent to stdin; *Stop* kills the program. |
+| 3. Run | F5 | saves the file, then runs `python -m syntax_import <file> <args>` in a subprocess (like IDLE runs code in a separate process). `sys.argv[1:]` is the list on the *sys.argv* tab (filled with *Add sys.argv...*, see below). stdout/stderr, including the line-mapped and colored tracebacks of the CLI, appear in the *Output* pane; double-click a traceback line to jump to it; a line can be sent to stdin; *Stop* kills the program. |
 
 Errors of steps 1 and 2 (directive errors, syntax errors raised by the editors, a module that
 cannot be imported) are shown in the status bar and highlighted at the right line of the source.
@@ -296,6 +296,48 @@ choosing them in the folder dialog; there is no free-text entry. They are used b
 the worker process (below) that runs steps 1 and 2 and the coloring has the file's folder followed
 by these folders in front of its `sys.path` (changing the list starts a new worker), and step 3
 passes them in `PYTHONPATH` together with the folder of the `syntax_import` package the editor uses.
+
+**Toolbar.** On the left a frame holds the six step buttons in 3 rows x 2 columns (*1. To Python*,
+*2. AST* / *3. Run*, *Stop* / *Show error*, *Clear cache*); on the right two buttons are stacked,
+*Add sys.path folder...* above *Add sys.argv...*; between them a box shows the current `sys.argv[1:]`.
+The toolbar needs about 700 px, so the whole window fits a 1024x768 screen. F5 (run), F6, F7, F8
+(error view) and F9 (clear cache) work as before.
+
+**sys.argv[1:].** *Add sys.argv...* (toolbar, *Options* menu or the *sys.argv* tab) asks for a command
+line, splits it into words and **appends** them after the arguments already in the list; clicking it
+again appends again, it never replaces. Splitting follows the shell rules of `shlex`: spaces separate
+words, single or double quotes group words (`"a b"` is one argument, `''` an empty one), and a backslash
+escapes the next character; on Windows backslashes are literal, so `C:\dir\file.txt` survives. A
+command line that cannot be split (for example an unterminated quote) is refused in the dialog, which
+shows the arguments it will add as you type. The *sys.argv* tab lists every argument: *Up*, *Down* and
+*Remove* act on the selected entries like on the *sys.path* tab, and *Clear sys.argv* (also in the
+*Options* menu) removes all of them. Step 3 passes exactly this list, in this order, as `sys.argv[1:]`
+and its header line in the Output pane prints it. The list is kept while the window is open (it is not
+saved with the file).
+
+**Titles in the lower tabs.** The description / title labels inside the lower tabs (the *To Python* info line, the *AST* info line, the two AST pane titles, the *sys.path* and *sys.argv* descriptions, the error pane title and the `sys.argv[1:]` box of the toolbar) wrap their text to the available width, so nothing is cut off when the window is narrow or resized.
+
+**Status bar.** The bottom bar shows status messages on the left and, in a fixed field on the right, the cursor position of the user source (`Ln <line>, Col <column>`). It is updated when the cursor moves by keyboard, mouse click, selection or an edit, and stays visible at every window size. Long status messages wrap in a narrow window instead of being cut off.
+
+**Find / Replace.** The pane that was clicked (or focused) last is the one that is searched; only the
+user source, the *To Python* pane and the two *AST* panes can be searched, the *Output*, *Error* and
+line-map panes show a message in the status bar instead. Replacing is possible only in the user source
+editor; for the other panes *Replace* and *Replace all* are disabled. All matches are highlighted, the
+current one is selected, and the read-only panes stay read-only.
+
+| Key | Action |
+| --- | --- |
+| Ctrl+F | open the *Find / Replace* window for the clicked pane (a single-line selection becomes the query) |
+| F3 / Shift+F3 | next / previous match (opens the window if there is no query yet) |
+| Ctrl+H | open the window with the focus on *Replace with* (replace works in the user source only) |
+| Enter / Shift+Enter in *Find* | next / previous match; Esc closes the window |
+
+Modes: *Plain text*; *Wildcard* (`*` any characters within a line, `?` one character); *Regular
+expression* (Python `re` syntax with `MULTILINE`, so `^` and `$` match at every line; the replacement may use
+`\1` or `\g<name>`, an invalid pattern or template is reported in the window, never raised). Options: *Match
+case* (off by default), *Whole word*, *Wrap around*. *Replace* replaces the selected match and moves to
+the next one; *Replace all* replaces every match in one undo step (Ctrl+Z). Replacing goes through the
+editor like typing, so the coloring and the title follow, and a stale step-2 failure mark is dropped.
 
 **Coloring with `colorize_pattern`.** The worker process imports the module named by the
 directive and, if it exports `colorize_pattern(patterns, tags)` (section 2), calls it and sends the collected patterns and tags
@@ -340,7 +382,7 @@ about 1200x800, at most 90% of the screen, centered) and cannot be made narrower
 type and message, and the traceback for non-syntax errors -- is shown as plain red text in a separate
 *Error* pane. That pane has no colorizer and never parses or colors its content; the text never
 contains ANSI escapes (`traceback.format_exception(..., colorize=False)` on 3.13+). By default the
-error pane replaces the lower notebook (the normal To Python / AST / Output / sys.path panes are
+error pane replaces the lower notebook (the normal To Python / AST / Output / sys.path / sys.argv panes are
 hidden). *View > Errors hide the normal panes* turns this off: the error is then only announced by the
 enabled *Show error* button. Switch between the error view and the normal view with that button,
 *View > Show error view* or **F8**. A successful transformation clears the error and returns to the

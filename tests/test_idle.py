@@ -839,12 +839,6 @@ print("second stdout line")
         root, app = self.root, self.app
         root.update()
         self.assertGreaterEqual(root.winfo_width(), min(app.toolbar.winfo_reqwidth(), int(root.winfo_screenwidth() * 0.9)))
-        if app.toolbar.winfo_reqwidth() > int(root.winfo_screenwidth() * 0.9):
-            # the window is limited to 90% of the screen, so on a small screen (CI runners: 1024x768 or
-            # 1280x1024) the toolbar cannot be shown completely
-            self.skipTest("screen %dx%d is too small for the whole toolbar (needs %d px, window limit %d px)" % (
-                root.winfo_screenwidth(), root.winfo_screenheight(), app.toolbar.winfo_reqwidth(),
-                int(root.winfo_screenwidth() * 0.9)))
         buttons = [c for c in app.toolbar.winfo_children()]
         right = root.winfo_rootx() + root.winfo_width()
         for c in buttons:

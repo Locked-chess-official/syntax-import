@@ -40,7 +40,7 @@ from ..core import (
 from ..linemap import LineMap
 
 __all__ = [
-    "SysPathEntries", "import_environment", "ToPythonResult", "AstComparison", "run_text_stage",
+    "SysPathEntries", "ArgvEntries", "import_environment", "ToPythonResult", "AstComparison", "run_text_stage",
     "run_ast_stage", "dump_tree", "diff_marks", "ColorizeSpec", "DIRECTIVE_PATTERN",
     "collect_colorize_patterns", "build_colorizer_prog", "syntax_modules_for_coloring",
     "split_args", "package_root", "build_run_command", "strip_ansi", "AnsiStripper",
@@ -83,6 +83,56 @@ class SysPathEntries:
 
     def move(self, index: int, delta: int) -> int:
         """Move entry ``index`` by ``delta`` positions; return its new index."""
+        new = max(0, min(len(self._entries) - 1, index + delta))
+        item = self._entries.pop(index)
+        self._entries.insert(new, item)
+        return new
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    @property
+    def entries(self) -> List[str]:
+        return list(self._entries)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(list(self._entries))
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+class ArgvEntries:
+    """Ordered list of the arguments of the program (the final `sys.argv[1:]`).
+
+    Unlike :class:`SysPathEntries` duplicates are allowed (`-v -v`) and every entry is an
+    arbitrary string. The GUI fills it with the words of a command line (see :func:`split_args`)."""
+
+    def __init__(self, entries: Iterable[str] = ()):
+        self._entries: List[str] = []
+        self.extend(entries)
+
+    def extend(self, args: Iterable[str]) -> int:
+        """Append `args` in order; return how many were added."""
+        new = list(args)
+        for a in new:
+            if not isinstance(a, str):
+                raise TypeError("arguments must be strings, not %r" % (type(a).__name__,))
+        self._entries.extend(new)
+        return len(new)
+
+    def add_command_line(self, text: str, windows: Optional[bool] = None) -> List[str]:
+        """Split `text` with :func:`split_args` and append the words; return them. Raises
+        `ValueError` (nothing is added) for e.g. an unterminated quote."""
+        words = split_args(text, windows)
+        self.extend(words)
+        return words
+
+    def remove_at(self, index: int) -> str:
+        return self._entries.pop(index)
+
+    def move(self, index: int, delta: int) -> int:
+        """Move entry `index` by `delta` positions; return its new index."""
         new = max(0, min(len(self._entries) - 1, index + delta))
         item = self._entries.pop(index)
         self._entries.insert(new, item)

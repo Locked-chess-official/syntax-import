@@ -1,15 +1,18 @@
 """The tkinter window of :mod:`syntax_import.idle` (modeled on IDLE's editor window).
 
 Layout: a source editor (idlelib's Percolator + a ColorDelegator extended with the syntax
-module's ``colorize_pattern``), a toolbar with the three steps and the argument line, and a
-notebook with the panes "1. To Python", "2. AST", "3. Output" and "sys.path", plus a separate
-plain-red "Error" pane for failed transformations (it has no colorizer and never parses its text).
+module's ``colorize_pattern``), a toolbar (left: the six step buttons in 3 rows x 2 columns, middle:
+the current ``sys.argv[1:]``, right: "Add sys.path folder..." above "Add sys.argv..."), and a
+notebook with the panes "1. To Python", "2. AST", "3. Output", "sys.path" and "sys.argv", plus a
+separate plain-red "Error" pane for failed transformations (it has no colorizer and never parses
+its text). Find / Replace (Ctrl+F, F3, Shift+F3, Ctrl+H) searches the pane that was clicked last.
 The lower display panes are read-only but copyable (see :func:`make_readonly_copyable`).
 All non-GUI work is done by :mod:`syntax_import.idle.model`.
 """
 
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -22,14 +25,18 @@ from idlelib.colorizer import ColorDelegator, color_config
 from idlelib.config import idleConf
 from idlelib.percolator import Percolator
 
-from . import model
+from . import model, search
 from .client import WorkerSession
+from .dialogs import CommandLineDialog, FindDialog
 from .protocol import ErrorData
 
 TITLE = "syntax_import IDLE"
 # error highlight; not one of the colorizer's own tags, so recoloring does not remove it
 ERROR_TAG = "SI_ERROR"
 TP_AST_ERROR_TAG = "SI_TP_AST_ERROR"   # step-2 error lines in the To Python pane
+FIND_TAG = "SI_FIND"                   # every match of the current search
+FIND_CUR_TAG = "SI_FIND_CURRENT"       # the match that was just found
+FIND_COLORS = {FIND_TAG: "#c8e1ff", FIND_CUR_TAG: "#ff9632"}
 FILETYPES = [("Extended Python", "*.spy"), ("Python", "*.py *.pyw"), ("All files", "*")]
 
 # colors for tags introduced by colorize_pattern that IDLE's theme does not define
@@ -180,6 +187,37 @@ def _font(root):
         return ("Consolas" if os.name == "nt" else "TkFixedFont", 10)
 
 
+def auto_wrap(label, padding: int = 6, target=None):
+    """Make a ``ttk.Label`` wrap its text to the width it is given, so it is never clipped when the
+    window (or its pane) is narrow or resized.
+
+    The label's ``wraplength`` follows its own width (or the width of ``target``);
+    it is updated on ``<Configure>``. Only a change of the WIDTH is acted on, and only when the new
+    wraplength differs from the current one, so the height change that wrapping causes cannot start a
+    resize loop. A label that is not mapped (its tab is hidden) is left alone until it is shown.
+    The label's requested width is kept small (``width=1``) so that its text never widens the
+    window's requested size or the minimum size. ``padding`` is subtracted for the label's own
+    padding / border."""
+    label.configure(justify="left", width=1)
+    watched = label if target is None else target
+
+    def on_configure(event, _label=label):
+        if event.width <= 1:
+            return
+        try:
+            width = event.width - padding
+            if target is not None:
+                width = target.winfo_width() - _label.winfo_x() - padding
+            width = max(width, 40)
+            if int(float(_label.cget("wraplength") or 0)) != width:
+                _label.configure(wraplength=width)
+        except (tk.TclError, ValueError):
+            pass
+
+    watched.bind("<Configure>", on_configure, add="+")
+    return label
+
+
 class IdleApp:
     """The main window. ``IdleApp(root, path=None)`` builds everything inside ``root``."""
 
@@ -202,8 +240,19 @@ class IdleApp:
         self._poll_after = None
         self._closed_streams = 0
         self.include_attributes = tk.BooleanVar(value=False)
-        self.args_var = tk.StringVar()
+        self.argv = model.ArgvEntries()                # the final sys.argv[1:] of step 3
+        self.argv_summary_var = tk.StringVar()
+        self.active_dialog: Optional[CommandLineDialog] = None   # the open "Add sys.argv" prompt
+        self.find_dialog: Optional[FindDialog] = None
+        self.search_query = ""
+        self.search_replacement = ""
+        self.search_options = search.SearchOptions()
+        self.search_message = ""
+        self.search_error = False
+        self._search_panes: Dict[tk.Text, tuple] = {}
+        self._search_widget: Optional[tk.Text] = None   # the pane that was clicked / focused last
         self.status_var = tk.StringVar(value="Ready")
+        self.cursor_var = tk.StringVar(value="Ln 1, Col 0")   # cursor position in the user source
         self.auto_hide_var = tk.BooleanVar(value=True)     # errors hide the normal lower panes
         self.error_view_var = tk.BooleanVar(value=False)   # the error pane is currently shown
         self.hunks: List = []
@@ -214,6 +263,12 @@ class IdleApp:
         self._build_menu()
         self._build_toolbar()
         self._size_window()
+
+        # The status bar is packed BEFORE the expanding PanedWindow: the packer gives space to the
+        # widgets in packing order, and the PanedWindow asks for more height (about 890 px) than a
+        # default-size window has, so a status bar packed after it got no space and stayed invisible
+        # unless the window was nearly as tall as the screen.
+        self._build_status_bar()
 
         paned = ttk.PanedWindow(root, orient="vertical")
         paned.pack(fill="both", expand=True)
@@ -233,9 +288,10 @@ class IdleApp:
         self._build_ast_tab(font)
         self._build_output_tab(font)
         self._build_syspath_tab()
+        self._build_argv_tab()
         self._build_error_pane(font)
+        self._setup_search()
 
-        ttk.Label(root, textvariable=self.status_var, anchor="w", relief="sunken").pack(fill="x", side="bottom")
         self._bind_keys()
         root.protocol("WM_DELETE_WINDOW", self.close)
         if path:
@@ -258,6 +314,23 @@ class IdleApp:
         root.geometry("%dx%d+%d+%d" % (w, h, x, y))
         root.minsize(min(need_w, int(sw * 0.9)), min(480, int(sh * 0.9)))
 
+    def _build_status_bar(self):
+        """Bottom bar: the status message on the left, the cursor position (Ln / Col) of the user
+        source in a fixed field on the right, so neither hides the other."""
+        bar = ttk.Frame(self.root)
+        bar.pack(fill="x", side="bottom")
+        self.status_frame = bar
+        self.cursor_label = ttk.Label(bar, textvariable=self.cursor_var, anchor="e", relief="sunken",
+                                      width=16, padding=(4, 0))
+        self.cursor_label.pack(side="right", fill="y")
+        self.status_bar = ttk.Label(bar, textvariable=self.status_var, anchor="w", relief="sunken", width=1)
+        self.status_bar.pack(side="left", fill="both", expand=True)
+        auto_wrap(self.status_bar)      # a long message wraps instead of being cut off in a narrow window
+
+    def _update_cursor_position(self) -> None:
+        line, col = self.text.index("insert").split(".")
+        self.cursor_var.set("Ln %s, Col %s" % (line, col))
+
     # ------------------------------------------------------------------ construction
     def _build_menu(self):
         menubar = tk.Menu(self.root)
@@ -277,9 +350,20 @@ class IdleApp:
         r.add_separator()
         r.add_command(label="Clear cache", accelerator="F9", command=self.clear_cache)
         menubar.add_cascade(label="Run", menu=r)
+        e = tk.Menu(menubar, tearoff=0)
+        e.add_command(label="Find...", accelerator="Ctrl+F", command=lambda: self.open_find())
+        e.add_command(label="Find next", accelerator="F3", command=lambda: self.find(backwards=False, open_if_empty=True))
+        e.add_command(label="Find previous", accelerator="Shift+F3",
+                      command=lambda: self.find(backwards=True, open_if_empty=True))
+        e.add_command(label="Replace...", accelerator="Ctrl+H", command=lambda: self.open_find(replace=True))
+        menubar.add_cascade(label="Edit", menu=e)
         o = tk.Menu(menubar, tearoff=0)
         o.add_command(label="Add sys.path folder...", command=self.add_sys_path)
         o.add_command(label="Show sys.path list", command=lambda: self.notebook.select(self.syspath_tab))
+        o.add_separator()
+        o.add_command(label="Add sys.argv...", command=self.add_sys_argv)
+        o.add_command(label="Clear sys.argv", command=self.clear_sys_argv)
+        o.add_command(label="Show sys.argv list", command=lambda: self.notebook.select(self.argv_tab))
         menubar.add_cascade(label="Options", menu=o)
         v = tk.Menu(menubar, tearoff=0)
         v.add_checkbutton(label="Show error view", accelerator="F8", variable=self.error_view_var,
@@ -290,20 +374,40 @@ class IdleApp:
         self.root.configure(menu=menubar)
 
     def _build_toolbar(self):
+        """Left: the six step buttons in a 3 x 2 grid; middle: the current sys.argv[1:]; right: the
+        two "add" buttons stacked vertically."""
         bar = ttk.Frame(self.root, padding=(4, 4))
         bar.pack(fill="x")
         self.toolbar = bar
-        ttk.Button(bar, text="1. To Python", command=self.step_to_python).pack(side="left")
-        ttk.Button(bar, text="2. AST", command=self.step_ast).pack(side="left", padx=(4, 0))
-        ttk.Button(bar, text="3. Run", command=self.step_run).pack(side="left", padx=(4, 0))
-        ttk.Button(bar, text="Stop", command=self.stop).pack(side="left", padx=(4, 12))
-        ttk.Label(bar, text="sys.argv[1:]:").pack(side="left")
-        self.args_entry = ttk.Entry(bar, textvariable=self.args_var, width=50)
-        self.args_entry.pack(side="left", fill="x", expand=True, padx=(4, 12))
-        ttk.Button(bar, text="Add sys.path folder...", command=self.add_sys_path).pack(side="left")
-        self.error_button = ttk.Button(bar, text="Show error", command=self.toggle_error_view, state="disabled")
-        self.error_button.pack(side="left", padx=(8, 0))
-        ttk.Button(bar, text="Clear cache", command=self.clear_cache).pack(side="left", padx=(8, 0))
+        steps = ttk.Frame(bar)
+        steps.pack(side="left")
+        self.steps_frame = steps
+        spec = [("1. To Python", self.step_to_python), ("2. AST", self.step_ast),
+                ("3. Run", self.step_run), ("Stop", self.stop),
+                ("Show error", self.toggle_error_view), ("Clear cache", self.clear_cache)]
+        self.step_buttons = {}
+        for n, (label, command) in enumerate(spec):
+            b = ttk.Button(steps, text=label, command=command, width=13)
+            b.grid(row=n // 2, column=n % 2, sticky="ew", padx=2, pady=2)
+            self.step_buttons[label] = b
+        self.error_button = self.step_buttons["Show error"]
+        self.error_button.configure(state="disabled")
+        side = ttk.Frame(bar)
+        side.pack(side="right")
+        self.side_frame = side
+        self.add_path_button = ttk.Button(side, text="Add sys.path folder...", command=self.add_sys_path, width=21)
+        self.add_path_button.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+        self.add_argv_button = ttk.Button(side, text="Add sys.argv...", command=self.add_sys_argv, width=21)
+        self.add_argv_button.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
+        mid = ttk.Frame(bar)
+        mid.pack(side="left", fill="both", expand=True, padx=10)
+        self.argv_frame = mid
+        ttk.Label(mid, text="sys.argv[1:]  (Options > Add sys.argv...)").pack(anchor="w")
+        self.argv_label = ttk.Label(mid, textvariable=self.argv_summary_var, anchor="nw",
+                                    relief="sunken", padding=(3, 2))
+        auto_wrap(self.argv_label, padding=14)
+        self.argv_label.pack(fill="both", expand=True, pady=(2, 0))
+        self._update_argv_summary()
 
     def _readonly_text(self, parent, font):
         frame, text = _scrolled_text(parent, font=font)
@@ -313,7 +417,9 @@ class IdleApp:
     def _build_to_python_tab(self, font):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="1. To Python")
+        self.tp_tab = tab
         self.tp_info = ttk.Label(tab, text="Press F6 (1. To Python) to see the code produced by text_editor.")
+        auto_wrap(self.tp_info)
         self.tp_info.pack(fill="x")
         body = ttk.Frame(tab)
         body.pack(fill="both", expand=True)
@@ -357,19 +463,21 @@ class IdleApp:
     def _build_ast_tab(self, font):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="2. AST")
+        self.ast_tab = tab
         top = ttk.Frame(tab)
         top.pack(fill="x")
         ttk.Checkbutton(top, text="include line/column attributes", variable=self.include_attributes,
                         command=self.step_ast).pack(side="left")
         ttk.Button(top, text="Next difference", command=self.next_difference).pack(side="left", padx=8)
         self.ast_info = ttk.Label(top, text="Press F7 (2. AST) to compare the trees.")
-        self.ast_info.pack(side="left", fill="x")
+        self.ast_info.pack(side="left", fill="both", expand=True)
+        auto_wrap(self.ast_info)
         panes = ttk.PanedWindow(tab, orient="horizontal")
         panes.pack(fill="both", expand=True)
         self.ast_texts = []
         for title in ("ast.parse(to-python code)", "after ast_editor"):
             f = ttk.Frame(panes)
-            ttk.Label(f, text=title, anchor="center").pack(fill="x")
+            auto_wrap(ttk.Label(f, text=title, anchor="center")).pack(fill="x")
             sf, t = self._readonly_text(f, font)
             sf.pack(fill="both", expand=True)
             for tag, color in DIFF_COLORS.items():
@@ -421,7 +529,8 @@ class IdleApp:
         top = ttk.Frame(pane)
         top.pack(fill="x")
         self.error_title = ttk.Label(top, text="Transformation error", foreground=ERROR_FG)
-        self.error_title.pack(side="left")
+        self.error_title.pack(side="left", fill="both", expand=True)
+        auto_wrap(self.error_title)
         ttk.Button(top, text="Back to normal view (F8)", command=self.show_normal_view).pack(side="right")
         sf, self.error_text = self._readonly_text(pane, font)
         sf.pack(fill="both", expand=True)
@@ -529,9 +638,10 @@ class IdleApp:
         tab = ttk.Frame(self.notebook, padding=4)
         self.syspath_tab = tab
         self.notebook.add(tab, text="sys.path")
-        ttk.Label(tab, text="Extra sys.path folders (used by steps 1-3; the file's own folder is always "
-                            "searched first). Folders can only be chosen with the folder dialog.").pack(fill="x")
-        self.path_list = tk.Listbox(tab, height=6)
+        self.syspath_info = ttk.Label(tab, text="Extra sys.path folders (used by steps 1-3; the file's own folder is always "
+                                                "searched first). Folders can only be chosen with the folder dialog.")
+        auto_wrap(self.syspath_info).pack(fill="x")
+        self.path_list = tk.Listbox(tab, height=6, exportselection=False)
         self.path_list.pack(fill="both", expand=True)
         row = ttk.Frame(tab)
         row.pack(fill="x")
@@ -539,6 +649,24 @@ class IdleApp:
         ttk.Button(row, text="Remove", command=self.remove_sys_path).pack(side="left", padx=4)
         ttk.Button(row, text="Up", command=lambda: self.move_sys_path(-1)).pack(side="left")
         ttk.Button(row, text="Down", command=lambda: self.move_sys_path(1)).pack(side="left", padx=4)
+
+    def _build_argv_tab(self):
+        tab = ttk.Frame(self.notebook, padding=4)
+        self.argv_tab = tab
+        self.notebook.add(tab, text="sys.argv")
+        self.argv_info = ttk.Label(tab, text="Arguments of the program: sys.argv[1:] of step 3, in this order. \"Add sys.argv...\" "
+                                             "asks for a command line, splits it like a shell and appends the words after the "
+                                             "existing entries.")
+        auto_wrap(self.argv_info).pack(fill="x")
+        self.argv_list = tk.Listbox(tab, height=6, selectmode="extended", exportselection=False)
+        self.argv_list.pack(fill="both", expand=True)
+        row = ttk.Frame(tab)
+        row.pack(fill="x")
+        ttk.Button(row, text="Add sys.argv...", command=self.add_sys_argv).pack(side="left")
+        ttk.Button(row, text="Remove", command=self.remove_sys_argv).pack(side="left", padx=4)
+        ttk.Button(row, text="Up", command=lambda: self.move_sys_argv(-1)).pack(side="left")
+        ttk.Button(row, text="Down", command=lambda: self.move_sys_argv(1)).pack(side="left", padx=4)
+        ttk.Button(row, text="Clear sys.argv", command=self.clear_sys_argv).pack(side="left", padx=(12, 0))
 
     def _bind_keys(self):
         r = self.root
@@ -551,11 +679,21 @@ class IdleApp:
         r.bind("<F7>", lambda e: self.step_ast())
         r.bind("<F8>", lambda e: self.toggle_error_view())
         r.bind("<F9>", lambda e: (self.clear_cache(), "break")[1])
+        r.bind("<Control-f>", self._on_ctrl_f)
+        r.bind("<Control-F>", self._on_ctrl_f)
+        r.bind("<Control-h>", self._on_ctrl_h)
+        r.bind("<Control-H>", self._on_ctrl_h)
+        r.bind("<F3>", self._on_f3)
+        r.bind("<Shift-F3>", self._on_shift_f3)
         self.text.bind("<Tab>", self._tab)
         self.text.bind("<Return>", self._newline)
         self.text.bind("<<Modified>>", self._on_modified)
         self.text.bind("<KeyRelease>", self._on_key)
         self.text.bind("<ButtonRelease>", self._on_key)
+        # the cursor can also move without a key / button release: selection by dragging, menu commands,
+        # undo, replace, search ... (Tk 8.5+ virtual event)
+        self.text.bind("<<Selection>>", self._on_cursor_moved, add="+")
+        self.text.bind("<FocusIn>", self._on_cursor_moved, add="+")
 
     # ------------------------------------------------------------------ editing helpers
     def _tab(self, event):
@@ -571,9 +709,14 @@ class IdleApp:
         self.text.see("insert")
         return "break"
 
+    def _on_cursor_moved(self, event=None):
+        try:
+            self._update_cursor_position()
+        except tk.TclError:
+            pass
+
     def _on_key(self, event=None):
-        line, col = self.text.index("insert").split(".")
-        self.status_var.set("Ln %s, Col %s" % (line, col))
+        self._update_cursor_position()
         if self._recolor_after is not None:
             self.root.after_cancel(self._recolor_after)
         self._recolor_after = self.root.after(500, self.update_coloring)
@@ -605,6 +748,7 @@ class IdleApp:
         self.text.edit_modified(False)
         self._forget_ast_failure()
         self.text.tag_remove(ERROR_TAG, "1.0", "end")
+        self._on_cursor_moved()
         self.update_coloring(force=True)
         self._update_title()
 
@@ -727,6 +871,75 @@ class IdleApp:
             new = self.sys_path.move(sel[0], delta)
             self._refresh_paths()
             self.path_list.selection_set(new)
+
+    # ------------------------------------------------------------------ sys.argv
+    @staticmethod
+    def _argv_display(arg: str) -> str:
+        """An argument as shown in the list: as is, or quoted when that would be ambiguous."""
+        return arg if arg and arg == arg.strip() and arg.isprintable() else repr(arg)
+
+    def _update_argv_summary(self) -> None:
+        text = repr(self.argv.entries)
+        self.argv_summary_var.set(text if len(text) <= 120 else text[:119] + "\u2026")
+
+    def _refresh_argv(self) -> None:
+        self.argv_list.delete(0, "end")
+        for a in self.argv:
+            self.argv_list.insert("end", self._argv_display(a))
+        self._update_argv_summary()
+
+    def ask_command_line(self) -> Optional[str]:
+        """Prompt for a command line (modal). Returns the text, or None if cancelled."""
+        dlg = CommandLineDialog(
+            self.root, "Add sys.argv",
+            "Command-line arguments to append to sys.argv[1:]. They are split like a shell does: spaces "
+            "separate words, quotes group words (\"a b\" or 'a b'), a backslash escapes the next character "
+            "(on Windows backslashes are literal, so C:\\dir\\file works).", model.split_args)
+        self.active_dialog = dlg
+        try:
+            return dlg.show()
+        finally:
+            self.active_dialog = None
+
+    def add_sys_argv(self) -> Optional[List[str]]:
+        """Ask for a command line and APPEND its words to sys.argv[1:] (existing entries stay and keep
+        their order; adding again appends again). Returns the added words (None if cancelled)."""
+        text = self.ask_command_line()
+        if text is None:
+            return None
+        return self.add_argv_text(text)
+
+    def add_argv_text(self, text: str) -> Optional[List[str]]:
+        try:
+            words = self.argv.add_command_line(text)
+        except ValueError as exc:
+            self.status_var.set("cannot parse the arguments: %s" % exc)
+            return None
+        if not words:
+            self.status_var.set("no arguments entered")
+            return words
+        self._refresh_argv()
+        self.status_var.set("sys.argv[1:] now has %d argument(s) (added %d)" % (len(self.argv), len(words)))
+        self.notebook.select(self.argv_tab)
+        return words
+
+    def remove_sys_argv(self):
+        for i in reversed(self.argv_list.curselection()):
+            self.argv.remove_at(i)
+        self._refresh_argv()
+
+    def move_sys_argv(self, delta: int):
+        sel = self.argv_list.curselection()
+        if sel:
+            new = self.argv.move(sel[0], delta)
+            self._refresh_argv()
+            self.argv_list.selection_set(new)
+
+    def clear_sys_argv(self) -> None:
+        """Remove ALL sys.argv[1:] entries."""
+        self.argv.clear()
+        self._refresh_argv()
+        self.status_var.set("sys.argv[1:] cleared")
 
     def clear_cache(self) -> Optional[int]:
         """Clear cache (toolbar button, Run menu, F9): stop the worker process and start a new one,
@@ -893,11 +1106,7 @@ class IdleApp:
                 return
             if not self.save():
                 return
-        try:
-            argv = model.split_args(self.args_var.get())
-        except ValueError as exc:
-            messagebox.showerror(TITLE, "Cannot parse the arguments: %s" % exc, parent=self.root)
-            return
+        argv = self.argv.entries
         cmd, env, cwd = model.build_run_command(self.path, argv, self.sys_path)
         self.notebook.select(self.output_tab)
         self.strip_ansi = {"stdout": model.AnsiStripper(), "stderr": model.AnsiStripper()}
@@ -993,6 +1202,345 @@ class IdleApp:
             return "break"
         return None
 
+    # ------------------------------------------------------------------ search / replace
+    # Ctrl+F opens the Find / Replace window, F3 / Shift+F3 find the next / previous match and Ctrl+H opens
+    # the window for replacing. The pane that is searched is the one that was clicked (or focused) last:
+    # the user source (find and replace), the To Python pane or one of the two AST panes (find only).
+    # The Output, Error and line-map panes are not searchable. Matches are highlighted with tags, so
+    # the read-only panes are never made editable.
+    def _setup_search(self) -> None:
+        panes = [(self.text, "user source", True),
+                 (self.tp_text, "To Python", True),
+                 (self.ast_texts[0], "AST (ast.parse of the converted code)", True),
+                 (self.ast_texts[1], "AST (after ast_editor)", True),
+                 (self.tp_gutter, "line map", False),
+                 (self.out_text, "Output", False),
+                 (self.error_text, "Error", False)]
+        for widget, name, supported in panes:
+            self._search_panes[widget] = (name, supported)
+            widget.bind("<Button-1>", lambda e, w=widget: self._remember_search_pane(w), add="+")
+            widget.bind("<FocusIn>", lambda e, w=widget: self._remember_search_pane(w), add="+")
+            # bound on the widget itself: Tk's own Ctrl+F / Ctrl+H (move right / backspace) must not run
+            for seq, handler in (("<Control-f>", self._on_ctrl_f), ("<Control-F>", self._on_ctrl_f),
+                                 ("<Control-h>", self._on_ctrl_h), ("<Control-H>", self._on_ctrl_h),
+                                 ("<F3>", self._on_f3), ("<Shift-F3>", self._on_shift_f3)):
+                widget.bind(seq, handler)
+            if supported:
+                for tag, color in FIND_COLORS.items():
+                    widget.tag_configure(tag, background=color)
+                    widget.tag_raise(tag)
+                widget.tag_raise("sel")
+        self._search_widget = self.text
+
+    def _remember_search_pane(self, widget) -> None:
+        if widget in self._search_panes and widget is not self._search_widget:
+            self._search_widget = widget
+            self._refresh_find_dialog_target()
+            if self.find_dialog is not None:
+                self.refresh_highlights()
+
+    def search_target(self) -> tuple:
+        """(widget, name, supported) of the pane that the next search looks at."""
+        widget = self._search_widget or self.text
+        name, supported = self._search_panes[widget]
+        return widget, name, supported
+
+    def _on_ctrl_f(self, event):
+        self._remember_search_pane(event.widget)
+        self.open_find()
+        return "break"
+
+    def _on_ctrl_h(self, event):
+        self._remember_search_pane(event.widget)
+        self.open_find(replace=True)
+        return "break"
+
+    def _on_f3(self, event):
+        self._remember_search_pane(event.widget)
+        self.find(backwards=False, open_if_empty=True)
+        return "break"
+
+    def _on_shift_f3(self, event):
+        self._remember_search_pane(event.widget)
+        self.find(backwards=True, open_if_empty=True)
+        return "break"
+
+    def _note_search(self, message: str, error: bool = False) -> None:
+        self.search_message, self.search_error = message, error
+        self.status_var.set(message)
+        if self.find_dialog is not None:
+            self.find_dialog.show_message(message, error)
+
+    def _refresh_find_dialog_target(self) -> None:
+        if self.find_dialog is not None:
+            widget, name, supported = self.search_target()
+            self.find_dialog.update_target(name, supported, widget is self.text)
+
+    def _pull_dialog(self) -> None:
+        """Take the query, replacement and options from the Find window if it is open."""
+        if self.find_dialog is not None:
+            self.search_query, self.search_replacement, self.search_options = self.find_dialog.settings()
+
+    def set_search(self, query=None, replacement=None, mode=None, match_case=None, whole_word=None,
+                   wrap=None) -> None:
+        """Set the search parameters (also in the Find window when it is open)."""
+        self._pull_dialog()
+        if query is not None:
+            self.search_query = query
+        if replacement is not None:
+            self.search_replacement = replacement
+        o = self.search_options
+        self.search_options = search.SearchOptions(
+            mode=o.mode if mode is None else mode,
+            match_case=o.match_case if match_case is None else match_case,
+            whole_word=o.whole_word if whole_word is None else whole_word,
+            wrap=o.wrap if wrap is None else wrap)
+        d = self.find_dialog
+        if d is not None:
+            d.find_var.set(self.search_query)
+            d.replace_var.set(self.search_replacement)
+            d.mode_var.set(search.MODE_LABELS[self.search_options.mode])
+            d.case_var.set(self.search_options.match_case)
+            d.word_var.set(self.search_options.whole_word)
+            d.wrap_var.set(self.search_options.wrap)
+
+    def search_changed(self) -> None:
+        """The query or an option was edited in the Find window: re-highlight (without moving)."""
+        self._pull_dialog()
+        self.refresh_highlights()
+
+    @staticmethod
+    def _selected_text(widget: tk.Text) -> str:
+        try:
+            return widget.get("sel.first", "sel.last")
+        except tk.TclError:
+            return ""
+
+    def open_find(self, replace: bool = False) -> bool:
+        """Show the Find / Replace window for the pane that was clicked last. Returns False (and says why
+        in the status bar) for a pane that cannot be searched."""
+        widget, name, supported = self.search_target()
+        if not supported:
+            self._note_search("Search is not supported in the %s pane (only the user source, the To Python "
+                              "pane and the AST panes can be searched)" % name, error=True)
+            self._refresh_find_dialog_target()
+            return False
+        self._pull_dialog()
+        picked = self._selected_text(widget)
+        if picked and "\n" not in picked and len(picked) <= 200 and self.search_options.mode == "text":
+            self.search_query = picked
+        if self.find_dialog is None:
+            self.find_dialog = FindDialog(self, self.search_query, self.search_replacement, self.search_options)
+        else:
+            self.set_search(query=self.search_query)
+        self._refresh_find_dialog_target()
+        if replace and widget is not self.text:
+            self._note_search("Replace works only in the user source editor, not in the %s pane" % name,
+                              error=True)
+        self.find_dialog.present(replace)
+        self.refresh_highlights()
+        return True
+
+    def close_find_dialog(self) -> None:
+        dialog, self.find_dialog = self.find_dialog, None
+        self._clear_find_tags()
+        if dialog is not None:
+            dialog.destroy()
+
+    def _close_dialogs(self) -> None:
+        if self.active_dialog is not None:
+            try:
+                self.active_dialog.top.destroy()
+            except tk.TclError:
+                pass
+        self.close_find_dialog()
+
+    def _clear_find_tags(self) -> None:
+        for widget, (_, supported) in self._search_panes.items():
+            if supported:
+                for tag in (FIND_TAG, FIND_CUR_TAG):
+                    widget.tag_remove(tag, "1.0", "end")
+
+    def _compile_query(self) -> Optional["re.Pattern"]:
+        self._pull_dialog()
+        try:
+            return search.compile_query(self.search_query, self.search_options)
+        except search.SearchError as exc:
+            self._note_search(str(exc), error=True)
+            return None
+
+    def _tag_all(self, widget, text, index, pattern) -> list:
+        """Highlight every match (up to search.MAX_HIGHLIGHTS) and return the list of all matches."""
+        for tag in (FIND_TAG, FIND_CUR_TAG):
+            widget.tag_remove(tag, "1.0", "end")
+        matches = search.find_all(pattern, text, search.MAX_HIGHLIGHTS + 1)
+        for start, end in matches[:search.MAX_HIGHLIGHTS]:
+            if end > start:
+                widget.tag_add(FIND_TAG, index.to_index(start), index.to_index(end))
+        return matches
+
+    def refresh_highlights(self) -> int:
+        """Highlight all matches of the current query in the searched pane (nothing else changes).
+        Returns the number of matches (0 for an empty / invalid query or an unsearchable pane)."""
+        self._clear_find_tags()
+        widget, name, supported = self.search_target()
+        if not supported:
+            return 0
+        self._pull_dialog()
+        if not self.search_query:
+            if self.find_dialog is not None:
+                self.find_dialog.show_message("")
+            return 0
+        pattern = self._compile_query()
+        if pattern is None:
+            return 0
+        text = widget.get("1.0", "end-1c")
+        matches = self._tag_all(widget, text, search.LineIndex(text), pattern)
+        n = len(matches)
+        self._note_search("%s%d match(es) in %s" % ("more than " if n > search.MAX_HIGHLIGHTS else "",
+                                                     min(n, search.MAX_HIGHLIGHTS), name))
+        return n
+
+    def _reveal(self, widget) -> None:
+        """Make the tab / view that contains a searched pane visible."""
+        if widget is self.text or widget.winfo_viewable():
+            return
+        if self.error_view_shown:
+            self.show_normal_view()
+        self.notebook.select(self.tp_tab if widget is self.tp_text else self.ast_tab)
+
+    def find(self, backwards: bool = False, open_if_empty: bool = False, _prefix: str = "") -> bool:
+        """Find the next (or previous) match in the searched pane, select and show it, and highlight all
+        matches. Returns whether a match was found. Errors (empty or invalid query, unsupported pane)
+        are reported in the status bar / Find window, never raised."""
+        widget, name, supported = self.search_target()
+        if not supported:
+            self._note_search("Search is not supported in the %s pane (only the user source, the To Python "
+                              "pane and the AST panes can be searched)" % name, error=True)
+            return False
+        self._pull_dialog()
+        if open_if_empty and not self.search_query:
+            self.open_find()
+            return False
+        pattern = self._compile_query()
+        if pattern is None:
+            self._clear_find_tags()
+            return False
+        text = widget.get("1.0", "end-1c")
+        index = search.LineIndex(text)
+        matches = self._tag_all(widget, text, index, pattern)
+        sel = widget.tag_ranges("sel")
+        if sel:
+            pos = index.to_offset(str(sel[0] if backwards else sel[1]))
+        else:
+            pos = index.to_offset(widget.index("insert"))
+        found = search.find_next(pattern, text, pos, backwards, self.search_options.wrap)
+        if found is None:
+            self._note_search("%s%r not found in %s" % (_prefix, self.search_query, name), error=True)
+            return False
+        start, end, wrapped = found
+        self._reveal(widget)
+        a, b = index.to_index(start), index.to_index(end)
+        widget.tag_remove("sel", "1.0", "end")
+        widget.tag_add("sel", a, b)
+        widget.mark_set("insert", a if backwards else b)
+        if end > start:
+            widget.tag_add(FIND_CUR_TAG, a, b)
+        widget.see(a)
+        n = len(matches)
+        number = matches.index((start, end)) + 1 if (start, end) in matches else 0
+        self._note_search("%sMatch %d of %s%d in %s%s" % (
+            _prefix, number, "more than " if n > search.MAX_HIGHLIGHTS else "", min(n, search.MAX_HIGHLIGHTS),
+            name, " (wrapped around)" if wrapped else ""))
+        return True
+
+    def _edit_source(self, edits) -> None:
+        """Apply (start, end, new text) edits, given as offsets into source(), to the editor as ONE undo
+        step. The edits go through the Percolator like typing, so the coloring follows."""
+        t = self.text
+        index = search.LineIndex(self.source())
+        auto = t.cget("autoseparators")
+        t.configure(autoseparators=False)
+        t.edit_separator()
+        try:
+            for start, end, new in reversed(edits):      # from the end, so earlier offsets stay valid
+                a = index.to_index(start)
+                if end > start:
+                    t.delete(a, index.to_index(end))
+                if new:
+                    t.insert(a, new)
+        finally:
+            t.edit_separator()
+            t.configure(autoseparators=auto)
+        self._after_source_edit()
+
+    def _after_source_edit(self) -> None:
+        """What typing triggers: drop a stale step-2 failure, refresh the title, schedule recoloring."""
+        if self._ast_failure is not None and self._ast_failure[0] != self.source():
+            self._forget_ast_failure()
+        self._update_title()
+        if self._recolor_after is not None:
+            self.root.after_cancel(self._recolor_after)
+        self._recolor_after = self.root.after(500, self.update_coloring)
+
+    def _editor_for_replace(self) -> bool:
+        widget, name, supported = self.search_target()
+        if widget is not self.text:
+            self._note_search("Replace works only in the user source editor, not in the %s pane" % name,
+                              error=True)
+            return False
+        return True
+
+    def replace_current(self) -> bool:
+        """Replace the selected match in the editor (if the selection is a match) and go on to the next
+        match. If the selection is not a match, just find the next one. Editor only."""
+        if not self._editor_for_replace():
+            return False
+        pattern = self._compile_query()
+        if pattern is None:
+            return False
+        text = self.source()
+        index = search.LineIndex(text)
+        sel = self.text.tag_ranges("sel")
+        if sel:
+            start, end = index.to_offset(str(sel[0])), index.to_offset(str(sel[1]))
+            m = pattern.search(text, start)
+            if m is not None and m.start() == start and m.end() == end:
+                try:
+                    new = search.expand_replacement(m, self.search_replacement, self.search_options.mode)
+                except search.SearchError as exc:
+                    self._note_search(str(exc), error=True)
+                    return False
+                self._edit_source([(start, end, new)])
+                self.text.tag_remove("sel", "1.0", "end")
+                self.text.mark_set("insert", search.LineIndex(self.source()).to_index(start + len(new)))
+                self.find(_prefix="Replaced 1 occurrence. ")
+                return True
+        self.find()
+        return False
+
+    def replace_all_matches(self) -> int:
+        """Replace every match in the editor (one undo step). Returns the number of replacements."""
+        if not self._editor_for_replace():
+            return 0
+        pattern = self._compile_query()
+        if pattern is None:
+            return 0
+        try:
+            edits = search.replace_all(pattern, self.source(), self.search_replacement, self.search_options.mode)
+        except search.SearchError as exc:
+            self._note_search(str(exc), error=True)
+            return 0
+        if not edits:
+            self._note_search("%r not found in user source" % self.search_query, error=True)
+            return 0
+        self._edit_source(edits)
+        self.text.tag_remove("sel", "1.0", "end")
+        n = self.refresh_highlights()
+        self._note_search("Replaced %d occurrence(s) (Ctrl+Z undoes all of them)%s" % (
+            len(edits), "" if not n else "; %d match(es) remain" % n))
+        return len(edits)
+
     # ------------------------------------------------------------------ closing
     def close(self):
         if not self.maybe_save():
@@ -1002,6 +1550,7 @@ class IdleApp:
     def destroy(self):
         """Stop the program (if any) and the worker process, cancel timers and destroy the window
         without asking."""
+        self._close_dialogs()
         self.worker.close()
         if self.proc is not None:
             if self.proc.poll() is None:

@@ -36,11 +36,11 @@ class SkipPolicyTest(unittest.TestCase):
         self.assertTrue(self.allowed(reason, version=(3, 9)))
         self.assertFalse(self.allowed(reason, version=(3, 13)))
 
-    def test_small_screen_skip_only_off_linux(self):
+    def test_small_screen_toolbar_skip_is_gone(self):
+        # the toolbar now fits a 1024x768 screen (tests/test_idle_toolbar_search.py), so that skip is a failure
         reason = "screen 1024x768 is too small for the whole toolbar (needs 1014 px, window limit 921 px)"
-        self.assertTrue(self.allowed(reason, platform="win32"))
-        self.assertTrue(self.allowed(reason, platform="darwin"))
-        self.assertFalse(self.allowed(reason, platform="linux"))
+        for platform in ("linux", "win32", "darwin"):
+            self.assertFalse(self.allowed(reason, platform=platform), platform)
 
     def test_reason_of(self):
         self.assertEqual(skip_policy.reason_of(("f.py", 3, "Skipped: Tk not available: x")), "Tk not available: x")
@@ -142,6 +142,22 @@ class DriverTest(unittest.TestCase):
         self.assertIn("toy/test_toy.py::T::test_b_hangs", out)
         self.assertIn("toy/test_toy.py::T::test_c_ok PASSED", out)   # ran in the "remaining" process
         self.assertIn("test_d_flaky", out)
+
+    def test_warnings_summary_is_not_a_running_test(self):
+        driver = load_driver()
+        nodeid = "tests/test_x.py::T::test_run"
+        lines = [nodeid + " PASSED [100%]", "",
+                 "============================== warnings summary ===============================",
+                 nodeid,
+                 "  threading.py:317: RuntimeWarning: the Tcl interpreter is leaked",
+                 "",
+                 "======================= 1 passed, 1 warning in 0.10s ======================="]
+        res = driver.Result(0, lines, None)
+        self.assertIsNone(res.inflight)
+        self.assertEqual(res.statuses, {nodeid: "PASSED"})
+        # a run that stopped before its result line still reports the test that was running
+        res = driver.Result(1, [nodeid], None)
+        self.assertEqual(res.inflight, nodeid)
 
     def test_flaky_test_passes_on_rerun(self):
         suite = self.SUITE.replace("time.sleep(120)", "pass")

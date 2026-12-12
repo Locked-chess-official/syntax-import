@@ -54,8 +54,15 @@ class Result:
         self.failed = []                # test ids that failed (any of the ways pytest shows it)
         self.inflight = None            # test that was running when the process ended abnormally
         current = None
+        finished = False                # the pytest result line was printed: the run ended normally
         for line in lines:
             s = line.strip()
+            if RESULT_LINE.match(s):
+                finished = True
+                current = None          # nothing after it (warnings summary, ...) is a running test
+                continue
+            if finished:
+                continue
             m = STATUS_LINE.match(s)
             if m:
                 self.statuses[m.group(1)] = m.group(2)
