@@ -34,6 +34,9 @@ urls = { Repository = "https://github.com/Locked-chess-official/syntax-import" }
 [project.scripts]
 syntax-import = "syntax_import.__main__:main"
 
+[project.gui-scripts]
+syntax-import-idle = "syntax_import.idle:main"
+
 [tool.hatch.build]
 packages = ["src/syntax_import"]
 

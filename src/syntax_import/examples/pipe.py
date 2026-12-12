@@ -120,6 +120,12 @@ def text_editor(text, original_text, context):
     return "".join(out), line_map
 
 
+def colorize_pattern(patterns, tags):
+    """Optional coloring hook (used by ``syntax_import.idle``): color the ``|>`` operator."""
+    patterns.append(r"(?P<PIPE_OPERATOR>\|>)")
+    tags["PIPE_OPERATOR"] = "SYNTAX_EXT"
+
+
 class _PipeRewriter(ast.NodeTransformer):
     def __init__(self, marker):
         self.marker = marker

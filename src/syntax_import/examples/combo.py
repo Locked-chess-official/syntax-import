@@ -49,3 +49,11 @@ def text_editor(text, original_text, context):
 
 def ast_editor(tree, line_map, context):
     return delegate_ast(MODULES, tree, line_map, context)
+
+
+def colorize_pattern(patterns, tags):
+    """Optional coloring hook: a composite module colors what its sub-modules color."""
+    for mod in MODULES:
+        hook = getattr(mod, "colorize_pattern", None)
+        if hook is not None:
+            hook(patterns, tags)

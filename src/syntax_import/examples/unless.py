@@ -80,6 +80,13 @@ def text_editor(text, original_text, context):
     return new_text, line_map
 
 
+def colorize_pattern(patterns, tags):
+    """Optional coloring hook (used by ``syntax_import.idle``): color the ``unless`` keyword like
+    a Python keyword when it starts a statement (same idea as idlelib's soft keywords)."""
+    patterns.append(r"^[ \t]*(?P<UNLESS_KEYWORD>unless)\b(?![ \t]*(?:[=.(\[,)\]:;]|[-+*/%&|^@]=))")
+    tags["UNLESS_KEYWORD"] = "KEYWORD"
+
+
 def ast_editor(tree, line_map, context):
     """unless is handled entirely at the text level; the AST is returned unchanged."""
     return tree

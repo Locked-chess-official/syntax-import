@@ -273,6 +273,46 @@ python -m unittest discover -s tests -t .
   syntax makes `tokenize` fail, the rest of the file is scanned line by line with a regex.
 * In "original" mode, positions inside rewritten lines are only accurate to the line; the columns cover the whole line.
 
+## 9. syntax_import.idle: an IDLE-like editor
+
+```bash
+python -m syntax_import.idle [file.spy]     # or: syntax-import-idle [file.spy]   (needs tkinter)
+```
+
+A small editor built from idlelib parts (`Percolator`, `ColorDelegator`, IDLE's theme and font) with
+three steps, available from the toolbar and the *Run* menu:
+
+| Step | Key | What it shows |
+| --- | --- | --- |
+| 1. To Python | F6 | the code produced by the syntax module's `text_editor` (directive blanked), colored with **plain** `idlelib.colorizer` for the running Python version; a left column maps every line to the original line. If `ast.parse` fails on it, the line is highlighted in both views. |
+| 2. AST | F7 | side by side: `ast.parse(<to-python code>)` and the tree after the module's `ast_editor` (same context as the text stage, like `transform`), as `ast.dump(indent=2)`; changed / removed / added lines are highlighted, *Next difference* jumps between them; optional line/column attributes. |
+| 3. Run | F5 | saves the file, then runs `python -m syntax_import <file> <args>` in a subprocess (like IDLE runs code in a separate process). `sys.argv[1:]` comes from the toolbar entry (split like a shell; on Windows backslashes are literal). stdout/stderr, including the line-mapped and colored tracebacks of the CLI, appear in the *Output* pane; double-click a traceback line to jump to it; a line can be sent to stdin; *Stop* kills the program. |
+
+Errors of steps 1 and 2 (directive errors, syntax errors raised by the editors, a module that
+cannot be imported) are shown in the status bar and highlighted at the right line of the source.
+
+**sys.path.** Folders can be added to `sys.path` on the *sys.path* tab (or *Options* menu) only by
+choosing them in the folder dialog; there is no free-text entry. They are used by all three steps:
+steps 1 and 2 import the syntax module with the file's folder followed by these folders in front
+of `sys.path` (modules imported from them are forgotten afterwards, so an edited syntax module is
+re-imported next time), and step 3 passes them in `PYTHONPATH` together with the folder of the
+`syntax_import` package the editor uses.
+
+**Coloring with `colorize_pattern`.** The editor imports the module named by the directive and,
+if it exports `colorize_pattern(patterns, tags)` (section 2), calls it and joins the collected
+patterns **in front of** idlelib's own pattern, so extension rules win and everything else is
+colored exactly like IDLE. A group without a `tags` entry uses its own name as tag (as in
+idlelib). Tag names IDLE knows (`KEYWORD`, `BUILTIN`, `STRING`, `COMMENT`, `DEFINITION`, ...) use
+the theme's colors; any other tag name (e.g. `SYNTAX_EXT`) gets a color of its own. Group names that
+clash with idlelib's or another module's groups are renamed automatically. A module without
+`colorize_pattern` (or whose hook fails; the problem is shown in the status bar) simply gets
+plain Python coloring. The word `syntax` of the directive line is colored as a keyword. A composite
+module colors its sub-modules' syntax by calling their hooks (see `examples/combo.py`); the examples
+color `|>` (`SYNTAX_EXT`) and `unless` (`KEYWORD`).
+
+The tkinter-free logic (steps, sys.path handling, argument splitting, pattern collection) is in
+`syntax_import.idle.model` and is covered by `tests/test_idle.py`.
+
 ## License
 
 MIT
