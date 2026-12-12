@@ -5,17 +5,16 @@ import unittest
 
 import syntax_import
 
+from . import _bootstrap
 from .helpers import TempModulesMixin
 
 import syntax_import.examples
 
-# works both for an installed package and for a source checkout on sys.path
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(syntax_import.__file__)))
 EXAMPLES = os.path.dirname(os.path.abspath(syntax_import.examples.__file__))
 
 
 def run_cli(*args):
-    env = dict(os.environ, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
+    env = _bootstrap.subprocess_env(PYTHONIOENCODING="utf-8")
     return subprocess.run([sys.executable, "-m", "syntax_import", *args], capture_output=True,
                           text=True, encoding="utf-8", env=env, cwd=EXAMPLES)
 
