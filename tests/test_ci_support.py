@@ -1,0 +1,155 @@
+"""Tests of the CI support code: the skip policy, module cleanup between tests and the run_tests.py driver."""
+
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+from . import skip_policy
+from .helpers import TempModulesMixin
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DRIVER = os.path.join(REPO, ".github", "scripts", "run_tests.py")
+
+
+class SkipPolicyTest(unittest.TestCase):
+    def allowed(self, reason, platform="linux", version=(3, 15)):
+        with mock.patch.object(sys, "platform", platform), mock.patch.object(sys, "version_info", version):
+            return skip_policy.is_allowed(reason)[0]
+
+    def test_broken_environment_skips_are_failures(self):
+        for reason in ("Tk not available: Can't find a usable tk.tcl",
+                       "Tk not available: no display name and no $DISPLAY environment variable",
+                       "tkinter/idlelib not available: No module named '_tkinter'"):
+            for platform in ("linux", "win32", "darwin"):
+                self.assertFalse(self.allowed(reason, platform), (reason, platform))
+
+    def test_unknown_skips_are_failures(self):
+        self.assertFalse(self.allowed("flaky on Tuesdays"))
+
+    def test_version_specific_skip(self):
+        reason = "no colored tracebacks before 3.13"
+        self.assertTrue(self.allowed(reason, version=(3, 9)))
+        self.assertFalse(self.allowed(reason, version=(3, 13)))
+
+    def test_small_screen_skip_only_off_linux(self):
+        reason = "screen 1024x768 is too small for the whole toolbar (needs 1014 px, window limit 921 px)"
+        self.assertTrue(self.allowed(reason, platform="win32"))
+        self.assertTrue(self.allowed(reason, platform="darwin"))
+        self.assertFalse(self.allowed(reason, platform="linux"))
+
+    def test_reason_of(self):
+        self.assertEqual(skip_policy.reason_of(("f.py", 3, "Skipped: Tk not available: x")), "Tk not available: x")
+
+
+class ModuleCleanupTest(unittest.TestCase):
+    """TempModulesMixin must forget the test's own modules but never unload other imports
+    (tkinter / _tkinter / idlelib: re-importing _tkinter is what broke the Tk 8.6 CI jobs)."""
+
+    def test_cleanup_is_selective(self):
+        sys.modules.pop("graphlib", None)
+        seen = {}
+
+        class Inner(TempModulesMixin):
+            def runTest(self):
+                self.write("ci_support_tmpmod.py", "VALUE = 1\n")
+                import ci_support_tmpmod  # noqa: F401
+                import graphlib  # noqa: F401  (a stdlib module no other test imports)
+
+        result = unittest.TestResult()
+        Inner().run(result)
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        try:
+            seen["tmp"] = "ci_support_tmpmod" in sys.modules
+            seen["stdlib"] = "graphlib" in sys.modules
+        finally:
+            sys.modules.pop("graphlib", None)
+        self.assertEqual(seen, {"tmp": False, "stdlib": True})
+
+    def test_tkinter_stays_loaded(self):
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            self.skipTest("tkinter is not installed in this Python (not a Tk problem of the repository)")
+        before = {n for n in sys.modules if n == "tkinter" or n.startswith(("tkinter.", "idlelib"))} | {"_tkinter"}
+        before &= set(sys.modules)
+
+        class Inner(TempModulesMixin):
+            def runTest(self):
+                import tkinter.ttk  # noqa: F401
+
+        result = unittest.TestResult()
+        Inner().run(result)
+        self.assertTrue(result.wasSuccessful())
+        self.assertTrue(before <= set(sys.modules), before - set(sys.modules))
+        self.assertIn("tkinter.ttk", sys.modules)
+
+
+def load_driver():
+    spec = importlib.util.spec_from_file_location("ci_run_tests", DRIVER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DriverTest(unittest.TestCase):
+    """run_tests.py with a toy test suite: a hang is killed, named, and the other tests still run."""
+
+    SUITE = textwrap.dedent('''
+        import os, time, unittest
+
+        class T(unittest.TestCase):
+            def test_a_ok(self):
+                pass
+
+            def test_b_hangs(self):
+                time.sleep(120)
+
+            def test_c_ok(self):
+                pass
+
+            def test_d_flaky(self):
+                marker = os.environ["TOY_MARKER"]
+                if not os.path.exists(marker):
+                    open(marker, "w").close()
+                    self.fail("first time")
+    ''')
+
+    def run_driver(self, suite, extra=()):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "toy"))
+            with open(os.path.join(d, "pytest.ini"), "w") as f:      # makes d the rootdir
+                f.write("[pytest]\n")
+            for name in ("__init__.py", "test_toy.py"):
+                with open(os.path.join(d, "toy", name), "w") as f:
+                    f.write(suite if name == "test_toy.py" else "")
+            env = dict(os.environ, TOY_MARKER=os.path.join(d, "marker"), GITHUB_ACTIONS="",
+                       PYTHONPATH="", SYNTAX_IMPORT_STRICT_SKIPS="")
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            proc = subprocess.run([sys.executable, DRIVER, "--tests", "toy", "--timeout", "0", *extra],
+                                  cwd=d, env=env, capture_output=True, text=True, timeout=120)
+            return proc.returncode, proc.stdout + proc.stderr
+
+    def test_hang_is_killed_named_and_rest_runs(self):
+        code, out = self.run_driver(self.SUITE, ["--idle-timeout", "4"])
+        self.assertEqual(code, 1, out)                       # the hung test fails again on its rerun
+        self.assertIn("killing the process tree", out)
+        self.assertIn("Hung tests", out)
+        self.assertIn("toy/test_toy.py::T::test_b_hangs", out)
+        self.assertIn("toy/test_toy.py::T::test_c_ok PASSED", out)   # ran in the "remaining" process
+        self.assertIn("test_d_flaky", out)
+
+    def test_flaky_test_passes_on_rerun(self):
+        suite = self.SUITE.replace("time.sleep(120)", "pass")
+        code, out = self.run_driver(suite)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Flaky", out)
+        self.assertIn("test_d_flaky", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

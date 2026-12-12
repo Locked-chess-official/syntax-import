@@ -6,6 +6,14 @@ name: Tests
 #
 # Failed tests are rerun once by .github/scripts/run_tests.py (only the failed tests, in a fresh
 # process); a job fails only if a test fails again. Flaky tests are listed in the job summary.
+# A pytest run that prints nothing for 5 minutes is killed with its whole process tree and the
+# test that was running is named (see the docstring of run_tests.py).
+#
+# SYNTAX_IMPORT_STRICT_SKIPS=1: every skip that is not on the allowlist in tests/skip_policy.py
+# is a failure (Tk / tkinter / idlelib not available, no display, ...), in every job, so a broken
+# environment can never make tests silently disappear. The allowed skips (a feature that does not
+# exist before Python 3.13; the toolbar test on the fixed 1024x768 screen of Windows/macOS runners)
+# are listed in the job summary.
 
 on:
   push:
@@ -22,6 +30,7 @@ concurrency:
 env:
   PYTHONUNBUFFERED: "1"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  SYNTAX_IMPORT_STRICT_SKIPS: "1"
 
 defaults:
   run:
@@ -31,7 +40,7 @@ jobs:
   core:
     name: core / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -75,12 +84,13 @@ jobs:
           PY
 
       - name: Run core tests (failed tests are rerun once)
+        timeout-minutes: 20
         run: python .github/scripts/run_tests.py -m "not gui"
 
   gui:
     name: gui / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -117,6 +127,7 @@ jobs:
           python -m pytest --version
 
       - name: Check tkinter, idlelib and the display
+        timeout-minutes: 3
         run: |
           cat > tk_check.py <<'PY'
           import tkinter, idlelib.colorizer
@@ -131,15 +142,17 @@ jobs:
             python tk_check.py
           fi
 
-      # --forbid-skip: the GUI tests skip themselves when Tk does not work; that must fail here.
-      # (The toolbar test also skips itself on a screen that is too small, e.g. 1024x768 on Windows
-      # and macOS runners; that skip is listed in the job summary.)
+      # The GUI tests skip themselves when Tk does not work; with SYNTAX_IMPORT_STRICT_SKIPS that is a
+      # failure. The toolbar test also skips itself on a screen that is too small (1024x768 on the
+      # Windows and macOS runners); that skip is allowed there, not on Linux (Xvfb is 1920x1080).
       - name: Run GUI tests on a virtual display (failed tests are rerun once)
         if: runner.os == 'Linux'
+        timeout-minutes: 20
         run: >
           xvfb-run -a -s "-screen 0 1920x1080x24"
-          python .github/scripts/run_tests.py -m gui --forbid-skip "Tk not available"
+          python .github/scripts/run_tests.py -m gui
 
       - name: Run GUI tests (failed tests are rerun once)
         if: runner.os != 'Linux'
-        run: python .github/scripts/run_tests.py -m gui --forbid-skip "Tk not available"
+        timeout-minutes: 20
+        run: python .github/scripts/run_tests.py -m gui

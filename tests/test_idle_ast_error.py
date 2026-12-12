@@ -132,7 +132,8 @@ class GuiStep2FailureTest(TempModulesMixin):
             self.root = tk.Tk()
         except Exception as exc:  # noqa: BLE001
             self.skipTest("Tk not available: %s" % exc)
-        self.root.withdraw()
+        # Mapped but far off-screen (not withdrawn): the panes get a real size, like in GuiInteractionTest.
+        self.root.geometry("-3000-3000")
         from syntax_import.idle.app import IdleApp
         self.app = IdleApp(self.root)
         self.write("astfail.py", ASTFAIL)

@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""CI test driver: run pytest, then rerun only the tests that failed, once.
+"""CI test driver: run pytest, rerun only the tests that failed (once), and never stall the job.
 
 The job fails only if a test fails again. Usage::
 
     python .github/scripts/run_tests.py [--label TEXT] [--tests PATH] [--timeout SECONDS]
-                                        [--forbid-skip REGEX] [other pytest options, e.g. -m gui]
+                                        [--idle-timeout SECONDS] [--deadline SECONDS]
+                                        [other pytest options, e.g. -m gui]
 
-Why a second pytest run instead of a plugin such as pytest-rerunfailures: a failing unittest
-subTest is reported as "SUBFAILED" while its test counts as passed, and the plugin does not
-rerun it. Here every failure line of the first run ("FAILED", "ERROR", "SUBFAILED") names a test,
-and the second run executes exactly those tests again, in a fresh process.
+Reruns. A second pytest run executes exactly the tests that failed in the first one, in a fresh
+process. (A plugin such as pytest-rerunfailures is not used: a failing unittest subTest is reported
+as "SUBFAILED" while its test counts as passed, and the plugin does not rerun it.)
 
-* first run exits 0                        -> done;
-* first run exits 1 (tests failed)         -> rerun the failed tests, exit with the rerun's status;
-* first run exits 2, 3, 4 (interrupted, internal or usage error), or 1 without any failure line
-  (a timeout in thread mode kills pytest before it can print its summary)
-                                           -> rerun the whole suite once;
-* first run exits 5 (no tests collected)   -> fail (a rerun cannot help).
+Hangs. Every pytest run is watched: if it prints nothing for --idle-timeout seconds, the whole
+process tree is killed and the test that was running (the last "path::test" line without a result,
+pytest runs with -v) is reported as hung. A hung test is rerun alone, once; the tests that had not
+run yet are run in a new process, so one hang does not hide the rest. pytest-timeout (when
+installed) fires first with --timeout-method=thread: it dumps the stacks of all threads and kills
+the process even if the main thread is blocked inside Tk (the "signal" method cannot interrupt
+that). --deadline is the wall-clock budget of the whole driver.
 
-pytest-timeout is used when it is installed (a hung test then fails instead of stalling the job).
-A summary is written to $GITHUB_STEP_SUMMARY and ::warning:: / ::error:: annotations are printed.
-Works on Python 3.9+ without any third-party package besides pytest.
+Exit status: 0 if every failed test passed on the rerun, 1 otherwise (5: no tests collected).
+A summary is written to $GITHUB_STEP_SUMMARY; ::warning:: / ::error:: annotations are printed.
+Needs Python 3.9+ and pytest only.
 """
 
 import argparse
@@ -30,110 +31,244 @@ import re
 import signal
 import subprocess
 import sys
+import threading
+import time
 
 FAIL_LINE = re.compile(r"^(?:FAILED|ERROR|SUBFAILED|SUBFAIL)(?:\(.*?\))? (\S+?\.py(?:::\S+)?)(?: - .*)?$")
 SKIP_LINE = re.compile(r"^SKIPPED \[\d+\] .*$")
 RESULT_LINE = re.compile(r"^=+ (.*\b(?:passed|failed|error|errors|skipped|deselected|no tests ran).* in [\d.]+s.*?) =+$")
+STATUS_LINE = re.compile(r"^(\S+\.py::\S+) (PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b")
+SUBFAIL_LINE = re.compile(r"^(\S+\.py::\S+) SUBFAIL")
+START_LINE = re.compile(r"^(\S+\.py::\S+)\s*$")
+COLLECTED_ID = re.compile(r"^(\S+\.py::\S+)$")
 GITHUB = bool(os.environ.get("GITHUB_ACTIONS"))
+BT = chr(96)
 
 
-def run(cmd, label):
+class Result:
+    def __init__(self, rc, lines, killed):
+        self.rc = rc
+        self.lines = lines
+        self.killed = killed            # None, or why the driver killed the process
+        self.statuses = {}              # test id -> last status of the test itself
+        self.failed = []                # test ids that failed (any of the ways pytest shows it)
+        self.inflight = None            # test that was running when the process ended abnormally
+        current = None
+        for line in lines:
+            s = line.strip()
+            m = STATUS_LINE.match(s)
+            if m:
+                self.statuses[m.group(1)] = m.group(2)
+                if m.group(1) == current:
+                    current = None
+                if m.group(2) in ("FAILED", "ERROR"):
+                    self._fail(m.group(1))
+                continue
+            m = SUBFAIL_LINE.match(s)
+            if m:
+                self._fail(m.group(1))
+                continue
+            m = FAIL_LINE.match(s)
+            if m:
+                self._fail(m.group(1))
+                continue
+            m = START_LINE.match(s)
+            if m:
+                current = m.group(1)
+        self.inflight = current
+
+    def _fail(self, test_id):
+        if test_id not in self.failed:
+            self.failed.append(test_id)
+
+    @property
+    def result_line(self):
+        for line in reversed(self.lines):
+            m = RESULT_LINE.match(line.strip())
+            if m:
+                return m.group(1)
+        return "no pytest result line"
+
+
+def kill_tree(proc):
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def execute(cmd, label, idle, total):
+    """Run cmd, echo its output, kill the process tree when it is silent for idle seconds or runs
+    longer than total seconds. Returns a Result."""
     print(("\n::group::%s" % label) if GITHUB else ("\n=== %s ===" % label), flush=True)
     print("$ " + " ".join(cmd), flush=True)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding="utf-8", errors="replace", env=env)
+                            encoding="utf-8", errors="replace", env=env, **kwargs)
     lines = []
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        lines.append(line.rstrip("\n"))
+    state = {"last": time.time()}
+
+    def pump():
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            lines.append(line.rstrip("\n"))
+            state["last"] = time.time()
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    started = time.time()
+    killed = None
+    while proc.poll() is None:
+        time.sleep(0.5)
+        now = time.time()
+        if idle and now - state["last"] > idle:
+            killed = "no output for %d s" % idle
+        elif total and now - started > total:
+            killed = "ran longer than %d s" % total
+        if killed:
+            print("\n::error::%s: killing the process tree (%s)" % (label, killed), flush=True)
+            kill_tree(proc)
+            break
     proc.wait()
+    reader.join(15)
     if GITHUB:
         print("::endgroup::", flush=True)
-    return proc.returncode, lines
+    return Result(proc.returncode, lines, killed)
 
 
-def failed_ids(lines):
-    ids = []
-    for line in lines:
-        m = FAIL_LINE.match(line.strip())
-        if m and m.group(1) not in ids:
-            ids.append(m.group(1))
-    return ids
-
-
-def result_line(lines):
-    for line in reversed(lines):
-        m = RESULT_LINE.match(line.strip())
-        if m:
-            return m.group(1)
-    return "no pytest result line"
+def collect_ids(base_options, tests):
+    cmd = [sys.executable, "-m", "pytest", "--collect-only", "-q", "--color=no", "-p", "no:cacheprovider"]
+    cmd += [o for o in base_options if o not in ("-v", "-rfEs")] + [tests]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    ids = [l.strip() for l in proc.stdout.splitlines() if COLLECTED_ID.match(l.strip())]
+    return ids or None
 
 
 def bullets(items):
-    return ["- `%s`" % i for i in items]
+    return ["- %s%s%s" % (BT, i, BT) for i in items]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--label", default=os.environ.get("CI_LABEL", "tests"))
     ap.add_argument("--tests", default="tests")
-    ap.add_argument("--timeout", type=int, default=180, help="seconds per test (needs pytest-timeout)")
-    ap.add_argument("--forbid-skip", metavar="REGEX", default=None,
-                    help="fail if a skipped test's reason matches (e.g. 'Tk not available' on a job that must run the GUI tests)")
+    ap.add_argument("--timeout", type=int, default=180, help="seconds per test (needs pytest-timeout; 0: off)")
+    ap.add_argument("--idle-timeout", type=int, default=300, help="kill a pytest run that prints nothing for this long")
+    ap.add_argument("--run-timeout", type=int, default=900, help="kill a single pytest run after this long")
+    ap.add_argument("--deadline", type=int, default=1080, help="wall-clock budget of the whole driver")
     args, pytest_args = ap.parse_known_args(argv)    # everything else goes to pytest, e.g. -m gui
 
-    options = ["-rfEs", "--color=no", "-p", "no:cacheprovider"] + pytest_args
+    options = ["-v", "-rfEs", "--color=no", "-p", "no:cacheprovider"] + pytest_args
     if args.timeout and importlib.util.find_spec("pytest_timeout") is not None:
-        method = "signal" if hasattr(signal, "SIGALRM") else "thread"
-        options += ["--timeout=%d" % args.timeout, "--timeout-method=%s" % method]
+        # "thread": dumps all stacks and kills the process even when the main thread is blocked in C code
+        options += ["--timeout=%d" % args.timeout, "--timeout-method=thread"]
     base = [sys.executable, "-m", "pytest"] + options
+    t0 = time.time()
 
-    rc1, out1 = run(base + [args.tests], "%s: first run" % args.label)
-    summary = ["## %s" % args.label, "", "First run: **%s** (exit code %d)" % (result_line(out1), rc1)]
-    skipped = [l.strip() for l in out1 if SKIP_LINE.match(l.strip())]
-    final = rc1
-    if rc1 == 0:
-        summary.append("No test failed, nothing was rerun.")
-    elif rc1 == 5:
+    def run(ids, label):
+        left = args.deadline - (time.time() - t0)
+        if left <= 5:
+            print("::error title=%s::the driver's %d s deadline is used up" % (args.label, args.deadline))
+            return Result(1, [], "deadline used up")
+        return execute(base + ids, label, args.idle_timeout, min(args.run_timeout, int(left)))
+
+    first = run([args.tests], "%s: first run" % args.label)
+    summary = ["## %s" % args.label, "", "First run: **%s** (exit code %d)" % (first.result_line, first.rc)]
+    skipped = [l.strip() for l in first.lines if SKIP_LINE.match(l.strip())]
+    final = first.rc
+    hung = []
+
+    if first.rc == 5:
         summary.append("**No tests were collected.**")
         print("::error title=%s::no tests were collected" % args.label)
+    elif first.rc != 0 or first.inflight or first.killed:
+        failed = list(first.failed)
+        done = dict(first.statuses)
+        res = first
+        if res.inflight:
+            hung.append((res.inflight, res.killed or "the process ended while the test was running"))
+        # a hang or crash ended the run early: run the tests that never started in new processes
+        guard = 0
+        while (res.inflight or res.killed) and guard < 6:
+            guard += 1
+            ids = collect_ids(options, args.tests)
+            if not ids:
+                break
+            pending = [i for i in ids if i not in done and i not in [h[0] for h in hung]]
+            if not pending:
+                break
+            summary += ["", "The run ended early; %d test(s) had not run, running them now." % len(pending)]
+            res = run(pending, "%s: remaining %d test(s)" % (args.label, len(pending)))
+            done.update(res.statuses)
+            for i in res.failed:
+                if i not in failed:
+                    failed.append(i)
+            if res.inflight:
+                hung.append((res.inflight, res.killed or "the process ended while the test was running"))
+        if hung:
+            summary += ["", "**Hung tests** (the process was killed; the test running at that moment):"]
+            summary += ["- %s%s%s: %s" % (BT, i, BT, why) for i, why in hung]
+            for i, why in hung:
+                print("::error title=%s: hung test::%s (%s)" % (args.label, i, why))
+        hung_ids = [h[0] for h in hung]
+        to_rerun = [i for i in failed if i not in hung_ids]
+        if not to_rerun and not hung_ids:
+            # exit code != 0 but no test is named: run the whole suite once more
+            summary += ["", "No failed test could be identified (exit code %d): rerunning the whole suite once." % first.rc]
+            again_res = run([args.tests], "%s: rerun of the whole suite" % args.label)
+            final = again_res.rc
+            summary += ["", "Rerun: **%s** (exit code %d)" % (again_res.result_line, again_res.rc)]
+            if final:
+                print("::error title=%s::tests failed again on the rerun" % args.label)
+        else:
+            summary += ["", "Failed in the first run (%d), rerun once:" % (len(to_rerun) + len(hung_ids))]
+            summary += bullets(to_rerun + hung_ids)
+            again = []
+            rc2 = 0
+            if to_rerun:
+                r2 = run(to_rerun, "%s: rerun of %d failed test(s)" % (args.label, len(to_rerun)))
+                rc2 = rc2 or r2.rc
+                summary += ["", "Rerun: **%s** (exit code %d)" % (r2.result_line, r2.rc)]
+                again += r2.failed + ([r2.inflight] if r2.inflight else [])
+                if r2.rc and not r2.failed and not r2.inflight:
+                    again += to_rerun             # the rerun itself broke: count them all as failed
+            for h in hung_ids:                    # a hung test is rerun alone
+                r3 = run([h], "%s: rerun of hung test %s" % (args.label, h))
+                rc2 = rc2 or r3.rc
+                if r3.rc or r3.inflight or r3.killed:
+                    again.append(h)
+                summary += ["", "Rerun of the hung test: **%s** (exit code %d)%s" % (
+                    r3.result_line, r3.rc, ", killed: " + r3.killed if r3.killed else "")]
+            again = list(dict.fromkeys(again))
+            flaky = [i for i in to_rerun + hung_ids if i not in again]
+            final = 1 if again else 0
+            if flaky:
+                summary += ["", "Flaky (failed once, passed on the rerun):"] + bullets(flaky)
+                for i in flaky:
+                    print("::warning title=%s: flaky test::%s failed once and passed on the rerun" % (args.label, i))
+            if again:
+                summary += ["", "**Failed again:**"] + bullets(again)
+                print("::error title=%s::tests failed again on the rerun" % args.label)
+            else:
+                summary.append("The job passes: the failures were gone on the rerun.")
     else:
-        ids = failed_ids(out1) if rc1 == 1 else []
-        if ids:
-            summary += ["", "Failed in the first run (%d), rerun once:" % len(ids)] + bullets(ids)
-            rc2, out2 = run(base + ids, "%s: rerun of %d failed test(s)" % (args.label, len(ids)))
-            again = set(failed_ids(out2))
-            if rc2 and not again:
-                again = set(ids)       # the rerun itself broke (crash, timeout): count all of them as failed
-            flaky = [i for i in ids if i not in again]
-        else:
-            why = ("the run did not finish normally (exit code %d)" % rc1) if rc1 != 1 else "no failure line was found"
-            summary += ["", "%s: the whole suite was rerun once." % why.capitalize()]
-            rc2, out2 = run(base + [args.tests], "%s: rerun of the whole suite" % args.label)
-            again = set(failed_ids(out2))
-            flaky = []
-        final = rc2
-        summary += ["", "Rerun: **%s** (exit code %d)" % (result_line(out2), rc2)]
-        if flaky:
-            summary += ["", "Flaky (failed once, passed on the rerun):"] + bullets(flaky)
-            for i in flaky:
-                print("::warning title=%s: flaky test::%s failed once and passed on the rerun" % (args.label, i))
-        if rc2:
-            summary += ["", "**Failed again:**"] + bullets(sorted(again)) if again else ["", "**The rerun failed.**"]
-            print("::error title=%s::tests failed again on the rerun" % args.label)
-        else:
-            summary.append("The job passes: the failures were gone on the rerun.")
-    if args.forbid_skip:
-        bad = [l for l in skipped if re.search(args.forbid_skip, l)]
-        if bad:
-            summary += ["", "**Forbidden skips (%d)** - these tests must run on this job:" % len(bad)] + bullets(bad[:20])
-            print("::error title=%s::%d test(s) were skipped that must run (%s)" % (args.label, len(bad), args.forbid_skip))
-            final = final or 1
-    if skipped:
-        summary += ["", "<details><summary>%d skipped test group(s)</summary>" % len(skipped), "",
-                    "```"] + skipped + ["```", "", "</details>"]
+        summary.append("No test failed, nothing was rerun.")
 
+    if skipped:
+        summary += ["", "<details><summary>%d skipped test group(s)</summary>" % len(skipped), "", BT * 3] + skipped + [BT * 3, "", "</details>"]
     text = "\n".join(summary) + "\n"
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
