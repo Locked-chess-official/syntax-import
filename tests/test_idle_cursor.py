@@ -131,10 +131,27 @@ class GuiCursorIndicatorTest(TempModulesMixin):
         self.assert_visible(app.status_bar, "status message")
         self.assert_visible(app.cursor_label, "cursor indicator")
         self.assertGreaterEqual(app.status_bar.winfo_height(), app.status_bar.winfo_reqheight())
-        wide = app.status_bar.winfo_height()
+        narrow = (app.status_bar.winfo_width(), app.status_bar.winfo_reqheight())
+        narrow_window = self.root.winfo_width()
         self.resize("1400x800")
-        self.assertLessEqual(app.status_bar.winfo_height(), wide)
+        wide = (app.status_bar.winfo_width(), app.status_bar.winfo_reqheight())
+        info = ("narrow: window %d, status width %d, requested height %d; wide: window %d, status width %d, "
+                "requested height %d" % (narrow_window, narrow[0], narrow[1], self.root.winfo_width(), wide[0], wide[1]))
+        # only if the window really became wider (a small screen may not allow 1400 px)
+        if wide[0] > narrow[0]:
+            self.assertLessEqual(wide[1], narrow[1], info)
+        self.assertGreaterEqual(app.status_bar.winfo_height(), app.status_bar.winfo_reqheight(), info)
         self.assert_visible(app.cursor_label, "cursor indicator")
+        # the wrapping itself, independent of the window manager: a smaller wraplength needs more lines
+        bar = app.status_bar
+        try:
+            bar.configure(wraplength=900)
+            few = bar.winfo_reqheight()
+            bar.configure(wraplength=300)
+            many = bar.winfo_reqheight()
+        finally:
+            self.root.update()
+        self.assertGreater(many, few, "status message requested height at wraplength 300 (%d) vs 900 (%d)" % (many, few))
 
 
 if __name__ == "__main__":

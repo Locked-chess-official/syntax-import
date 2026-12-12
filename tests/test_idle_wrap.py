@@ -86,41 +86,81 @@ class GuiWrapTest(TempModulesMixin):
                 self.show(tab)
                 widths[geometry] = (label.winfo_width(), self.wraplength(label))
             with self.subTest(label=str(label)):
+                info = "; ".join("%s: label width %d, wraplength %d" % (g, w, l) for g, (w, l) in widths.items())
                 for geometry, (width, wrap) in widths.items():
                     self.assertGreater(width, 1, geometry)
                     self.assertLessEqual(wrap, width, geometry)          # never wider than the label
                     self.assertGreaterEqual(wrap, width - 20, geometry)  # and uses (almost) all of it
-                self.assertLess(widths["717x700"][1], widths["1000x700"][1])
-                self.assertLess(widths["1000x700"][1], widths["1300x700"][1])
+                # a wider window gives a wider label, unless the screen / window manager does not let the
+                # window become that wide (a 1024 px screen): then the widths are equal, which is fine
+                order = ["717x700", "1000x700", "1300x700"]
+                for small, big in zip(order, order[1:]):
+                    if widths[big][0] > widths[small][0]:
+                        self.assertLess(widths[small][1], widths[big][1], info)
+                    else:
+                        self.assertEqual(widths[small][1], widths[big][1], info)
+                self.assertLessEqual(widths["717x700"][0], widths["1300x700"][0], info)
+
+    def geometry_info(self, label):
+        return ("window %dx%d (requested %s), label width %d, height %d, requested height %d, wraplength %d"
+                % (self.root.winfo_width(), self.root.winfo_height(), self.root.geometry(), label.winfo_width(),
+                   label.winfo_height(), label.winfo_reqheight(), self.wraplength(label)))
+
+    def reqheight_at_wraplength(self, label, wraplength):
+        """The height the label asks for with this wraplength, read before the event loop runs: the
+        auto_wrap <Configure> handler puts the wraplength back to the label's real width as soon as it
+        does. Independent of the window manager and of the screen size."""
+        label.configure(wraplength=wraplength)
+        return label.winfo_reqheight()
 
     def test_long_descriptions_wrap_to_several_lines_when_narrow(self):
         app = self.app
         # A text that is much longer than any width used here, so that it needs more lines when the
-        # window is narrow whatever the platform's font is (on macOS the real descriptions need two
-        # lines at 717 px and at 1300 px alike, which made "taller when narrow" depend on the font).
+        # window is narrow whatever the platform's font is.
         long_text = " ".join("word%02d" % i for i in range(60))
         for tab, label in ((app.syspath_tab, app.syspath_info), (app.argv_tab, app.argv_info)):
             original = label.cget("text")
             label.configure(text=long_text)
             try:
+                # 1. the wrapping itself, driven directly (no window manager involved)
+                wide_req = self.reqheight_at_wraplength(label, 1200)
+                narrow_req = self.reqheight_at_wraplength(label, 400)
+                with self.subTest(label=str(label), check="wraplength"):
+                    self.assertGreater(narrow_req, wide_req,
+                                       "requested height at wraplength 400 (%d) is not above the one at 1200 (%d); %s"
+                                       % (narrow_req, wide_req, self.geometry_info(label)))
+                self.settle()
+
+                # 2. through the window: only meaningful if the window manager really made the label
+                #    narrower (a 1024 px wide screen cannot show a 1300 px wide window)
                 self.resize("1300x700")
                 self.show(tab)
-                wide_height = label.winfo_height()
+                wide = (label.winfo_width(), self.wraplength(label), label.winfo_reqheight(), label.winfo_height())
+                wide_info = self.geometry_info(label)
                 self.resize("717x700")
                 self.show(tab)
-                with self.subTest(label=str(label)):
-                    self.assertGreater(label.winfo_height(), wide_height)
-                    self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight())
+                narrow = (label.winfo_width(), self.wraplength(label), label.winfo_reqheight(), label.winfo_height())
+                narrow_info = self.geometry_info(label)
+                with self.subTest(label=str(label), check="window"):
+                    if narrow[0] < wide[0]:
+                        self.assertLess(narrow[1], wide[1], "wraplength did not follow the width: wide %s; narrow %s"
+                                        % (wide_info, narrow_info))
+                        self.assertGreater(narrow[2], wide[2], "requested height did not grow: wide %s; narrow %s"
+                                           % (wide_info, narrow_info))
+                        # (the shown height is not compared: it is limited by the space the tab has)
+                    # the label shows all of its text (not clipped), whatever the width
+                    self.assertGreaterEqual(narrow[3], narrow[2], "label is clipped: " + narrow_info)
                     self.assertLessEqual(label.winfo_rootx() + label.winfo_width(),
-                                         self.root.winfo_rootx() + self.root.winfo_width())
+                                         self.root.winfo_rootx() + self.root.winfo_width(), narrow_info)
             finally:
                 label.configure(text=original)
+                self.settle()
         # the real descriptions are never clipped at the narrowest size either
         self.resize("717x700")
         for tab, label in ((app.syspath_tab, app.syspath_info), (app.argv_tab, app.argv_info)):
             self.show(tab)
             with self.subTest(label=str(label), text="real description"):
-                self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight())
+                self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight(), self.geometry_info(label))
 
     def test_hidden_tab_is_updated_when_it_is_shown_again(self):
         app = self.app
