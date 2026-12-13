@@ -40,7 +40,10 @@ syntax-import = "syntax_import.__main__:main"
 syntax-import-idle = "syntax_import.idle:main"
 
 [tool.hatch.build]
-packages = ["src/syntax_import"]
+# `packages` also acts as the list of directories that are included. In the project the package is
+# src/syntax_import, but the sdist stores it as syntax_import (hatchling strips src/), and
+# `python -m build` builds the wheel from the sdist: name both so that wheel is complete too.
+packages = ["src/syntax_import", "syntax_import"]
 
 [tool.hatch.build.targets.wheel]
 include = [
