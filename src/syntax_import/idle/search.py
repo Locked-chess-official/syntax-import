@@ -58,7 +58,8 @@ def compile_query(query: str, options: SearchOptions) -> "re.Pattern[str]":
     try:
         return re.compile(body, flags)
     except re.error as exc:
-        where = " at position %d" % exc.pos if getattr(exc, "pos", None) is not None and options.mode == "regex" \
+        pos = getattr(exc, "pos", None)
+        where = " at position %d" % pos if pos is not None and options.mode == "regex" \
             and not options.whole_word else ""
         raise SearchError("invalid regular expression: %s%s" % (exc.msg, where)) from None
     except (OverflowError, RecursionError) as exc:   # pragma: no cover - pathological patterns
@@ -144,6 +145,6 @@ class LineIndex:
         return "%d.%d" % (line, offset - self._starts[line - 1])
 
     def to_offset(self, index: str) -> int:
-        line, col = index.split(".")
-        line = max(1, min(int(line), len(self._starts)))
-        return self._starts[line - 1] + int(col)
+        line_text, col_text = index.split(".")
+        line = max(1, min(int(line_text), len(self._starts)))
+        return self._starts[line - 1] + int(col_text)

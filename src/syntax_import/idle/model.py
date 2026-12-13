@@ -24,7 +24,7 @@ import shlex
 import sys
 import types
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from .. import core
 from ..core import (
@@ -61,25 +61,62 @@ class SysPathEntries:
 
     The GUI only adds entries chosen with a folder dialog; this class additionally insists that
     every entry is an existing directory.
+
+    The folders of the file's startup config (``<name>_syntax_prepare.json``) are the *locked*
+    entries (:meth:`set_locked`): they always come first, cannot be removed or moved, and a folder
+    equal to one of them cannot be added. :attr:`entries`, iteration and :meth:`move` /
+    :meth:`remove_at` only concern the user's own entries, which always come after the locked ones
+    (:attr:`all_entries` is both lists in that order).
     """
 
     def __init__(self, entries: Iterable[str] = ()):
         self._entries: List[str] = []
+        self._locked: List[str] = []
         for e in entries:
             self.add(e)
 
+    def set_locked(self, paths: Iterable[str]) -> List[str]:
+        """Replace the locked entries; user entries equal to one of them are dropped (and returned)."""
+        locked: List[str] = []
+        for p in paths:
+            norm = os.path.normpath(os.path.abspath(p))
+            if _key(norm) not in {_key(x) for x in locked}:
+                locked.append(norm)
+        self._locked = locked
+        keys = {_key(x) for x in locked}
+        dropped = [e for e in self._entries if _key(e) in keys]
+        self._entries = [e for e in self._entries if _key(e) not in keys]
+        return dropped
+
+    @property
+    def locked(self) -> List[str]:
+        return list(self._locked)
+
+    def is_locked(self, path: str) -> bool:
+        return bool(path) and _key(path) in {_key(x) for x in self._locked}
+
+    @property
+    def all_entries(self) -> List[str]:
+        return self._locked + self._entries
+
     def add(self, path: str) -> bool:
-        """Add a folder (made absolute); return False if it is already present."""
+        """Add a folder (made absolute) after the others; return False if it is already present
+        (also as a locked entry)."""
         if not path or not os.path.isdir(path):
             raise ValueError("not an existing folder: %r" % (path,))
         norm = os.path.normpath(os.path.abspath(path))
-        if any(_key(e) == _key(norm) for e in self._entries):
+        if any(_key(e) == _key(norm) for e in self._entries + self._locked):
             return False
         self._entries.append(norm)
         return True
 
     def remove(self, path: str) -> None:
+        """Remove a user entry (a locked entry stays)."""
         self._entries = [e for e in self._entries if _key(e) != _key(path)]
+
+    def remove_at(self, index: int) -> str:
+        """Remove the user entry at ``index`` (an index into :attr:`entries`)."""
+        return self._entries.pop(index)
 
     def move(self, index: int, delta: int) -> int:
         """Move entry ``index`` by ``delta`` positions; return its new index."""
@@ -784,7 +821,7 @@ def source_lines_for(tp: ToPythonResult, first: int, last: int) -> Tuple[int, ..
     up to (not including) the mapped line of the next mapped to-python line."""
     rows = dict(tp.mapping_rows())
     n_src = len(core._lines(tp.source))
-    out = set()
+    out: Set[int] = set()
     mapped = sorted((n, o) for n, o in rows.items() if o is not None)
     last_row = max(rows) if rows else 1
     for n in range(max(1, first), last + 1):

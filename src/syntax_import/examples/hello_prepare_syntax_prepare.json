@@ -1,0 +1,6 @@
+{
+    "paths": ["prepare_lib"],
+    "run": [
+        {"module": "greetings", "func": "Greeter.setup"}
+    ]
+}

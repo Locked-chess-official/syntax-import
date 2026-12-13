@@ -20,7 +20,7 @@ import threading
 import codecs
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from idlelib.colorizer import ColorDelegator, color_config
 from idlelib.config import idleConf
@@ -44,6 +44,8 @@ FILETYPES = [("Extended Python", "*.spy"), ("Python", "*.py *.pyw"), ("All files
 EXTRA_TAG_COLORS = ["#b000b0", "#008080", "#b05a00", "#5050d0", "#a00030", "#307030"]
 DIFF_COLORS = {"changed": "#fff2a8", "removed": "#ffd0d0", "added": "#d0f5d0"}
 ERROR_FG = "#c00000"   # color of the text in the transformation-error pane
+LOCKED_PREFIX = "[startup config] "   # how a locked sys.path entry (from <name>_syntax_prepare.json) is listed
+LOCKED_FG = "#555555"
 
 
 class SyntaxColorDelegator(ColorDelegator):
@@ -174,7 +176,7 @@ def make_readonly_copyable(text: tk.Text) -> tk.Text:
     if aqua:
         text.bind("<Command-a>", on_select_all)
         text.bind("<Command-A>", on_select_all)
-    blocked = ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<PasteSelection>>", "<Control-v>", "<Control-V>",
+    blocked: Tuple[str, ...] = ("<<Paste>>", "<<Cut>>", "<<Clear>>", "<<PasteSelection>>", "<Control-v>", "<Control-V>",
                 "<Control-x>", "<Control-X>", "<Shift-Insert>", "<Shift-Delete>", "<Control-z>", "<Control-Z>",
                 "<Control-y>", "<Button-2>")
     if aqua:
@@ -268,9 +270,9 @@ class IdleApp:
         self.worker = WorkerSession()
         self._color_generation = -1
         self.error_view_shown = False
-        self._color_key = None
-        self._recolor_after = None
-        self._poll_after = None
+        self._color_key: Optional[Tuple[Optional[str], Tuple[str, ...]]] = None   # what the coloring was last computed for
+        self._recolor_after: Optional[str] = None     # id of the pending root.after() callbacks
+        self._poll_after: Optional[str] = None
         self._closed_streams = 0
         self.include_attributes = tk.BooleanVar(value=False)
         self.argv = model.ArgvEntries()                # the final sys.argv[1:] of step 3
@@ -650,7 +652,10 @@ class IdleApp:
         """Show a transformation error in the error pane (and highlight its line in the editor)."""
         self.current_error = err
         self._set_text(self.error_text, err.text)
-        self.error_title.configure(text="Transformation error in step %s (%s)" % (err.step, err.stage))
+        if err.is_startup_error:
+            self.error_title.configure(text="Startup config error (%s)" % err.stage)
+        else:
+            self.error_title.configure(text="Transformation error in step %s (%s)" % (err.step, err.stage))
         self.error_button.configure(state="normal")
         self.text.tag_remove(ERROR_TAG, "1.0", "end")
         if err.lineno:
@@ -659,7 +664,10 @@ class IdleApp:
         msg = "%s: %s" % (err.exc_type, err.message)
         if err.lineno:
             msg += " (line %d)" % err.lineno
-        self.status_var.set("step %s failed - %s" % ("1 (to python)" if err.step == "to python" else "2 (AST)", msg))
+        if err.is_startup_error:
+            self.status_var.set("startup config failed - %s" % msg)
+        else:
+            self.status_var.set("step %s failed - %s" % ("1 (to python)" if err.step == "to python" else "2 (AST)", msg))
         if self.auto_hide_var.get():
             self._set_error_view(True)
         else:
@@ -681,17 +689,24 @@ class IdleApp:
         tab = ttk.Frame(self.notebook, padding=4)
         self.syspath_tab = tab
         self.notebook.add(tab, text="sys.path")
-        self.syspath_info = ttk.Label(tab, text="Extra sys.path folders (used by steps 1-3; the file's own folder is always "
-                                                "searched first). Folders can only be chosen with the folder dialog.")
+        self.syspath_info = ttk.Label(tab, text="Extra sys.path folders (used by steps 1-3). Folders marked "
+                                                + LOCKED_PREFIX.strip() + " come from the file's startup config "
+                                                "(<name>_syntax_prepare.json) and are always first, before the file's "
+                                                "own folder; they cannot be removed or moved. The other folders come "
+                                                "after them and can only be chosen with the folder dialog.")
         auto_wrap(self.syspath_info).pack(fill="x")
         self.path_list = tk.Listbox(tab, height=6, exportselection=False)
         self.path_list.pack(fill="both", expand=True)
+        self.path_list.bind("<<ListboxSelect>>", self._update_path_buttons)
         row = ttk.Frame(tab)
         row.pack(fill="x")
         ttk.Button(row, text="Add folder...", command=self.add_sys_path).pack(side="left")
-        ttk.Button(row, text="Remove", command=self.remove_sys_path).pack(side="left", padx=4)
-        ttk.Button(row, text="Up", command=lambda: self.move_sys_path(-1)).pack(side="left")
-        ttk.Button(row, text="Down", command=lambda: self.move_sys_path(1)).pack(side="left", padx=4)
+        self.path_remove_button = ttk.Button(row, text="Remove", command=self.remove_sys_path)
+        self.path_remove_button.pack(side="left", padx=4)
+        self.path_up_button = ttk.Button(row, text="Up", command=lambda: self.move_sys_path(-1))
+        self.path_up_button.pack(side="left")
+        self.path_down_button = ttk.Button(row, text="Down", command=lambda: self.move_sys_path(1))
+        self.path_down_button.pack(side="left", padx=4)
 
     def _build_argv_tab(self):
         tab = ttk.Frame(self.notebook, padding=4)
@@ -815,13 +830,14 @@ class IdleApp:
         """Re-read the directive; when it (or the sys.path list) changed, collect the module's
         colorize_pattern and recolor the editor."""
         self._recolor_after = None
+        self._sync_prepare()
         src = self.source()
         try:
             directive, _ = model.parse_directive(src, self.filename())
             name = directive.module_name if directive else None
         except Exception:  # noqa: BLE001
             name = None
-        key = (name, tuple(self.sys_path))
+        key = (name, tuple(self.sys_path.all_entries))
         if key == self._color_key and self._color_generation == self.worker.generation and not force:
             return
         self._color_key = key
@@ -870,6 +886,7 @@ class IdleApp:
         with open(path, "rb") as f:
             data = f.read()
         self.path = os.path.abspath(path)
+        self._sync_prepare()
         self.set_source(model.core._decode(data))
 
     def save(self) -> bool:
@@ -892,10 +909,51 @@ class IdleApp:
         return self.save()
 
     # ------------------------------------------------------------------ sys.path
-    def _refresh_paths(self):
+    def _show_paths(self) -> None:
+        """Redraw the sys.path list: the locked startup-config folders first, then the user's."""
+        sel = self.path_list.curselection()
         self.path_list.delete(0, "end")
+        for p in self.sys_path.locked:
+            self.path_list.insert("end", LOCKED_PREFIX + p)
+            self.path_list.itemconfigure("end", foreground=LOCKED_FG, selectforeground=LOCKED_FG)
         for p in self.sys_path:
             self.path_list.insert("end", p)
+        for i in sel:
+            if i < self.path_list.size():
+                self.path_list.selection_set(i)
+        self._update_path_buttons()
+
+    def _update_path_buttons(self, event=None) -> None:
+        """Remove / Up / Down are disabled for the locked entries, and Up for the first user entry
+        (nothing may move above the locked ones)."""
+        sel = self.path_list.curselection()
+        n = len(self.sys_path.locked)
+        total = n + len(self.sys_path)
+        locked = any(i < n for i in sel)
+        up = not sel or (not locked and sel[0] > n)
+        down = not sel or (not locked and sel[0] < total - 1)
+        for button, ok in ((self.path_remove_button, not locked), (self.path_up_button, up),
+                           (self.path_down_button, down)):
+            button.state(["!disabled"] if ok else ["disabled"])
+
+    def _sync_prepare(self):
+        """Read the edited file's startup config (cached until the JSON file changes or Clear cache)
+        and show its folders as the locked entries of the sys.path list."""
+        state = self.worker.prepare_state(self.filename())
+        if list(state.paths) != self.sys_path.locked:
+            dropped = self.sys_path.set_locked(state.paths)
+            self._show_paths()
+            if dropped:
+                self.status_var.set("now in the startup config, removed from the list: %s" % ", ".join(dropped))
+        return state
+
+    def _user_index(self, index: int) -> Optional[int]:
+        """The index into the user's entries of a list index, or None for a locked entry."""
+        n = len(self.sys_path.locked)
+        return index - n if index >= n else None
+
+    def _refresh_paths(self):
+        self._show_paths()
         if self.worker.worker is not None:
             self.worker.restart("sys.path folders changed", self.filename(), self.sys_path.entries)
         self.update_coloring(force=True)
@@ -907,22 +965,37 @@ class IdleApp:
             self.add_sys_path_folder(folder)
 
     def add_sys_path_folder(self, folder: str) -> None:
-        if not self.sys_path.add(folder):
+        if self.sys_path.is_locked(folder):
+            self.status_var.set("already on the list (from the startup config): %s" % folder)
+        elif not self.sys_path.add(folder):
             self.status_var.set("already on the list: %s" % folder)
-        self._refresh_paths()
+        else:
+            self._refresh_paths()
         self.notebook.select(self.syspath_tab)
 
     def remove_sys_path(self):
-        for i in reversed(self.path_list.curselection()):
-            self.sys_path.remove(self.path_list.get(i))
+        sel = self.path_list.curselection()
+        if any(self._user_index(i) is None for i in sel):
+            self.status_var.set("folders from the startup config cannot be removed")
+        for i in reversed(sel):
+            u = self._user_index(i)
+            if u is not None:
+                self.sys_path.remove_at(u)
         self._refresh_paths()
 
     def move_sys_path(self, delta: int):
         sel = self.path_list.curselection()
-        if sel:
-            new = self.sys_path.move(sel[0], delta)
-            self._refresh_paths()
-            self.path_list.selection_set(new)
+        if not sel:
+            return
+        u = self._user_index(sel[0])
+        if u is None:
+            self.status_var.set("folders from the startup config cannot be moved")
+            return
+        new = self.sys_path.move(u, delta) + len(self.sys_path.locked)
+        self._refresh_paths()
+        self.path_list.selection_clear(0, "end")
+        self.path_list.selection_set(new)
+        self._update_path_buttons()
 
     # ------------------------------------------------------------------ sys.argv
     @staticmethod
@@ -999,6 +1072,7 @@ class IdleApp:
         The To Python / AST views and the error pane are cleared, and the coloring is refreshed.
         Returns the new worker's process id."""
         self.worker.clear(self.filename(), self.sys_path.entries)
+        self._sync_prepare()
         for t in (self.tp_text, self.tp_gutter, *self.ast_texts):
             self._set_text(t, "")
         self.tp_info.configure(text="cache cleared - run step 1 again")
@@ -1025,6 +1099,7 @@ class IdleApp:
     def step_to_python(self):
         """Step 1: show the Python code produced by the syntax module's text_editor."""
         self.notebook.select(0)
+        self._sync_prepare()
         res, err = self.worker.step_to_python(self.source(), self.filename(), self.sys_path.entries)
         self._after_worker_request()
         pending = self._pending_ast_failure()
@@ -1071,6 +1146,7 @@ class IdleApp:
     def step_ast(self):
         """Step 2: ast.parse(to-python code) next to the tree after ast_editor."""
         self.notebook.select(1)
+        self._sync_prepare()
         cmp, err = self.worker.step_ast(self.source(), self.filename(), self.sys_path.entries,
                                         include_attributes=self.include_attributes.get())
         self._after_worker_request()

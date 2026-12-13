@@ -37,7 +37,7 @@ class SkipPolicyTest(unittest.TestCase):
         self.assertFalse(self.allowed(reason, version=(3, 13)))
 
     def test_small_screen_toolbar_skip_is_gone(self):
-        # the toolbar now fits a 1024x768 screen (tests/test_idle_toolbar_search.py), so that skip is a failure
+        # the toolbar fits a 1024x768 screen (tests/test_idle_toolbar_search.py), so that skip is a failure
         reason = "screen 1024x768 is too small for the whole toolbar (needs 1014 px, window limit 921 px)"
         for platform in ("linux", "win32", "darwin"):
             self.assertFalse(self.allowed(reason, platform=platform), platform)

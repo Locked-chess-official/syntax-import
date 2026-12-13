@@ -17,7 +17,7 @@ module whose ``text_editor`` / ``ast_editor`` call :func:`delegate_text` / :func
 
 or simply ``text_editor, ast_editor = make_composite(pipe, unless)``.
 
-The context a sub-module receives (no longer an empty dict when delegated) keeps everything
+The context a sub-module receives keeps everything
 syntax_import creates under the key ``"__all__"`` (``context["__all__"]``); a sub-module stores its own
 data under ``context[__name__]``. ``context["__all__"]`` contains:
 
@@ -61,7 +61,7 @@ from .core import (
     public_context,
     remap_syntax_error,
 )
-from .linemap import LineMap
+from .linemap import LineMap, LineMapLike
 
 __all__ = ["DelegationStep", "delegate_text", "delegate_ast", "make_composite"]
 
@@ -198,7 +198,7 @@ def delegate_text(
 def delegate_ast(
     modules: Sequence[ModuleRef],
     tree: ast.Module,
-    line_map: Any,
+    line_map: LineMapLike,
     context: Dict[str, Any],
     *,
     before: Optional[Callable[[int, Any, ast.Module, Dict[str, Any]], Optional[ast.Module]]] = None,
@@ -255,8 +255,15 @@ def delegate_ast(
     return tree
 
 
-def make_composite(*modules: ModuleRef, text_before=None, text_after=None, ast_before=None,
-                   ast_after=None, reverse_ast: bool = False, owner: Optional[str] = None):
+def make_composite(
+    *modules: ModuleRef,
+    text_before: Optional[Callable[[int, Any, str, Dict[str, Any]], TextHookResult]] = None,
+    text_after: Optional[Callable[[DelegationStep], TextHookResult]] = None,
+    ast_before: Optional[Callable[[int, Any, ast.Module, Dict[str, Any]], Optional[ast.Module]]] = None,
+    ast_after: Optional[Callable[[int, Any, ast.Module, Dict[str, Any]], Optional[ast.Module]]] = None,
+    reverse_ast: bool = False,
+    owner: Optional[str] = None,
+) -> Tuple[Callable[[str, str, Dict[str, Any]], Any], Callable[[ast.Module, Any, Dict[str, Any]], ast.Module]]:
     """Build the ``(text_editor, ast_editor)`` pair of a composite module in one line::
 
         text_editor, ast_editor = make_composite("pkg.pipe", "pkg.unless")

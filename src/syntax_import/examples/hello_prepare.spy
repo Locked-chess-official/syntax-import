@@ -1,0 +1,7 @@
+# Example: a startup config. hello_prepare_syntax_prepare.json (next to this file) puts the folder
+# prepare_lib in front of sys.path and calls greetings.Greeter.setup() before this file is transformed
+# and run, so the module below is found and already set up.
+syntax import syntax_import.examples.pipe
+from greetings import Greeter
+
+Greeter.greeting |> print

@@ -5,8 +5,13 @@
 
 * the worker is started lazily, and again after it crashed or timed out;
 * it is replaced (killed, new process) when the sys.path folders or the file's folder changed,
-  when the edited file's code changed since the worker last processed it (steps 1 and 2), and on
+  when the file's startup config (``<name>_syntax_prepare.json``) changed, when the edited file's
+  code changed since the worker last processed it (steps 1 and 2), and on
   :meth:`WorkerSession.clear` (Clear cache).
+
+The startup config's ``paths`` are resolved here (:meth:`WorkerSession.prepare_state`; commands run in
+this process, the results are cached until Clear cache or a change of the JSON file) and passed to
+the worker, which calls its ``run`` entries. Errors are returned as "startup config" errors.
 
 The GUI process itself never imports syntax modules.
 """
@@ -18,13 +23,15 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from .. import prepare
 from . import model
 from .protocol import AstData, ErrorData, ProtocolError, ToPythonData, read_message, write_message
 
 __all__ = ["WorkerError", "WorkerTimeout", "WorkerCrashed", "WorkerProcess", "WorkerSession",
-           "DEFAULT_TIMEOUT", "COLORING_TIMEOUT"]
+           "PrepareState", "DEFAULT_TIMEOUT", "COLORING_TIMEOUT"]
 
 DEFAULT_TIMEOUT = 30.0      # seconds for step 1 / step 2
 COLORING_TIMEOUT = 10.0
@@ -52,18 +59,42 @@ def _python(python: Optional[str]) -> str:
     return python
 
 
+@dataclass(frozen=True)
+class PrepareState:
+    """The startup config of the edited file as the editor sees it."""
+
+    file: Optional[str] = None                     # the JSON file, None: the file has no config
+    signature: Optional[Tuple[str, int, int]] = None
+    paths: Tuple[str, ...] = ()                    # resolved, in order (empty after an error)
+    error: Optional[ErrorData] = None              # reading the file or resolving a path failed
+
+    @property
+    def key(self) -> Optional[Tuple[Any, ...]]:
+        """What the worker depends on: a different key means a new worker."""
+        if self.file is None:
+            return None
+        return (self.file, self.signature, self.paths, self.error is not None)
+
+
 class WorkerProcess:
     """One running worker process."""
 
     def __init__(self, extra_paths: Iterable[str] = (), script_dir: Optional[str] = None,
-                 python: Optional[str] = None):
+                 python: Optional[str] = None, prepare_file: Optional[str] = None,
+                 prepare_paths: Iterable[str] = ()):
         self.extra_paths = [os.path.normpath(os.path.abspath(p)) for p in extra_paths]
         self.script_dir = script_dir
+        self.prepare_file = prepare_file
+        self.prepare_paths = list(prepare_paths)
         cmd = [_python(python), "-m", "syntax_import.idle.worker"]
         if script_dir:
             cmd += ["--script-dir", script_dir]
         for p in self.extra_paths:
             cmd += ["--path", p]
+        if prepare_file:
+            cmd += ["--prepare", prepare_file]
+            for p in self.prepare_paths:
+                cmd += ["--prepare-path", p]
         env = dict(os.environ)
         parts = [model.package_root()] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
         env["PYTHONPATH"] = os.pathsep.join(parts)
@@ -207,13 +238,37 @@ class WorkerSession:
         self.restart_reasons: List[str] = []
         self.last_cache: Dict[str, int] = {}
         self.last_output = ""
-        self._config: Optional[Tuple[Tuple[str, ...], Optional[str]]] = None
+        self._config: Optional[Tuple[Any, ...]] = None
         self._processed: Optional[Tuple[str, str]] = None    # (source, filename) last sent to steps
+        self._prepare: PrepareState = PrepareState()          # last startup config state
+        self._filename: str = model.UNTITLED
 
     # -- process management
     @staticmethod
     def _config_for(filename: str, extra_paths: Iterable[str]) -> Tuple[Tuple[str, ...], Optional[str]]:
         return (tuple(os.path.normpath(os.path.abspath(p)) for p in extra_paths), model._script_dir(filename))
+
+    def prepare_state(self, filename: str) -> PrepareState:
+        """The startup config of ``filename``: its resolved paths or its error. Kept while the JSON file
+        is unchanged (same modification time and size); :meth:`clear` forgets it."""
+        json_file = prepare.find_config(filename) if filename and filename != model.UNTITLED else None
+        if json_file is None:
+            state = PrepareState()
+        else:
+            sig = prepare.signature(json_file)
+            old = self._prepare
+            if old.file == json_file and old.signature == sig:
+                return old
+            try:
+                state = PrepareState(json_file, sig, tuple(prepare.resolve_paths(prepare.load_config(json_file))))
+            except prepare.PrepareError as exc:
+                state = PrepareState(json_file, sig, (), ErrorData.from_prepare_error(exc))
+        self._prepare = state
+        return state
+
+    def _full_config(self, filename: str, extra_paths: Iterable[str]) -> Tuple[Any, ...]:
+        self._filename = filename
+        return self._config_for(filename, extra_paths) + (self.prepare_state(filename),)
 
     @property
     def pid(self) -> Optional[int]:
@@ -221,7 +276,10 @@ class WorkerSession:
 
     def _spawn(self, config, reason: str) -> None:
         self._stop()
-        self.worker = WorkerProcess(config[0], config[1], self.python)
+        state = config[2] if len(config) > 2 else PrepareState()
+        ok = state.file is not None and state.error is None
+        self.worker = WorkerProcess(config[0], config[1], self.python, state.file if ok else None,
+                                    state.paths if ok else ())
         self._config = config
         self._processed = None
         self.last_cache = {}
@@ -237,19 +295,22 @@ class WorkerSession:
                 extra_paths: Optional[Iterable[str]] = None) -> None:
         """Replace the worker by a new process now."""
         if filename is not None or extra_paths is not None or self._config is None:
-            config = self._config_for(filename or model.UNTITLED, extra_paths or ())
+            config = self._full_config(filename or model.UNTITLED, extra_paths or ())
         else:
-            config = self._config
+            config = self._full_config(self._filename, self._config[0])
         self._spawn(config, reason)
 
     def clear(self, filename: Optional[str] = None, extra_paths: Optional[Iterable[str]] = None) -> None:
-        """Clear cache: a fresh worker process (no imported syntax modules, empty step-1 cache)."""
+        """Clear cache: a fresh worker process (no imported syntax modules, empty step-1 cache); the
+        startup config is read again and its paths are computed again (commands run again)."""
+        prepare.clear_cache()
+        self._prepare = PrepareState()
         self.restart("Clear cache", filename, extra_paths)
 
     def ensure(self, filename: str, extra_paths: Iterable[str], source: Optional[str] = None) -> None:
         """Make sure a suitable worker runs; replace it if its folders differ or (when source is
         given) the edited file's code changed since the worker last processed it."""
-        config = self._config_for(filename, extra_paths)
+        config = self._full_config(filename, extra_paths)
         if self.worker is None:
             self._spawn(config, "start")
         elif not self.worker.alive():
@@ -258,6 +319,8 @@ class WorkerSession:
             self._spawn(config, "sys.path folders changed")
         elif config[1] != self._config[1]:
             self._spawn(config, "the file's folder changed")
+        elif config[2].key != self._config[2].key:
+            self._spawn(config, "the startup config changed")
         elif source is not None and self._processed is not None and self._processed != (source, filename):
             self._spawn(config, "the file's code changed")
 
@@ -265,7 +328,8 @@ class WorkerSession:
         self._stop()
 
     # -- requests
-    def _request(self, step: str, op: str, timeout: float, **fields: Any):
+    def _request(self, step: str, op: str, timeout: float, **fields: Any
+                 ) -> Tuple[Optional[Dict[str, Any]], Optional[ErrorData]]:
         try:
             resp = self.worker.request(op, timeout, **fields)
         except WorkerError as exc:
@@ -279,6 +343,9 @@ class WorkerSession:
 
     def step_to_python(self, source: str, filename: str = model.UNTITLED, extra_paths: Iterable[str] = ()
                        ) -> Tuple[Optional[ToPythonData], Optional[ErrorData]]:
+        state = self.prepare_state(filename)
+        if state.error is not None:
+            return None, state.error
         self.ensure(filename, extra_paths, source)
         resp, err = self._request("to python", "step1", self.timeout, source=source, filename=filename)
         if resp is None:
@@ -288,6 +355,9 @@ class WorkerSession:
 
     def step_ast(self, source: str, filename: str = model.UNTITLED, extra_paths: Iterable[str] = (),
                  include_attributes: bool = False) -> Tuple[Optional[AstData], Optional[ErrorData]]:
+        state = self.prepare_state(filename)
+        if state.error is not None:
+            return None, state.error
         self.ensure(filename, extra_paths, source)
         resp, err = self._request("AST", "step2", self.timeout, source=source, filename=filename,
                                   include_attributes=include_attributes)
@@ -300,6 +370,9 @@ class WorkerSession:
                  base_groups: Iterable[str] = ()) -> Tuple[Optional[str], model.ColorizeSpec, Optional[str]]:
         """(module name, ColorizeSpec, error message). Does not count as processing the file's
         code, so typing does not restart the worker."""
+        state = self.prepare_state(filename)
+        if state.error is not None:
+            return None, model.ColorizeSpec(), "startup config: " + state.error.message
         self.ensure(filename, extra_paths)
         resp, err = self._request("coloring", "coloring", self.coloring_timeout, source=source,
                                   filename=filename, base_groups=list(base_groups))

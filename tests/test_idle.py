@@ -1,4 +1,4 @@
-"""Tests of syntax_import.idle: the tkinter-free model, plus a GUI smoke test when Tk is usable."""
+"""Tests of syntax_import.idle: the tkinter-free model, and the GUI panes when Tk is usable."""
 
 import ast
 import importlib
@@ -601,7 +601,7 @@ class ReadonlyKeyTests(unittest.TestCase):
 
 
 class GuiInteractionTest(TempModulesMixin):
-    """Hidden-window checks: read-only-but-copyable panes, and the transformation error pane.
+    """Off-screen window checks: read-only-but-copyable panes, and the transformation error pane.
 
     The window is placed far off-screen (not withdrawn) so that it can receive keyboard focus."""
 

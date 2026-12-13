@@ -61,7 +61,7 @@ class Step2LocationTests(TempModulesMixin):
 
     def test_syntax_error_keeps_to_python_location(self):
         cmp, err = model.step_ast(JOINED % "syn", self.fn)
-        self.assertEqual(err.lineno, 3)            # reported line is in the source, as before
+        self.assertEqual(err.lineno, 3)            # reported line is in the source
         self.assertEqual(err.tp_lines, (3,))
         self.assertEqual(err.source_lines, (3, 4, 5))
 
@@ -204,7 +204,7 @@ class GuiStep2FailureTest(TempModulesMixin):
         self.assertIsNotNone(app.step_ast())
         self.assertEqual(app.tp_text.tag_ranges(TP_AST_ERROR_TAG), ())
         self.assertEqual(app.text.tag_ranges(ERROR_TAG), ())
-        # step-1 error: unchanged behaviour, only its own line highlighted
+        # step-1 error: only its own line is highlighted
         app.set_source("syntax import syntax_import.examples.unless\nunless x\n")
         self.assertIsNone(app.step_to_python())
         self.assertEqual(app.current_error.step, "to python")

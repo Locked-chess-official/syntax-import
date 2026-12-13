@@ -83,8 +83,8 @@ If either is missing (or not callable), `SyntaxModuleError` (a subclass of `Impo
 One `context` dict is created per file and handed to `text_editor` and `ast_editor` (the same object
 in both stages). Its keys are namespaced by module:
 
-* `context["__all__"]` -- public data created by `syntax_import` itself (reserved; delegation info,
-  see section 4). Other modules should treat it as read-mostly.
+* `context["__all__"]` -- public data: what `syntax_import` itself creates (the delegation info, see
+  section 4) and the `__inject__` dict below. A module keeps its private data under its own name instead.
 * `context[__name__]` -- everything a syntax module stores for itself goes under **its own module
   name** (`__name__`), so that composed modules never clash.
 * `context["__all__"]["__inject__"]` -- a dict that is **injected into the finally executed module as the
@@ -104,9 +104,7 @@ def text_editor(text, original_text, context):
 print(__syntax_import_variables__["my_syntax_module"]["count"])   # 3
 ```
 
-The context is also available afterwards as `TransformResult.context`. This replaces the earlier
-flat layout (`context["pipe_marker"]`, `context["delegator"]`, ...): delegation keys now live under
-`context["__all__"]` and there is no backward-compatible flat access.
+The context is also available afterwards as `TransformResult.context`.
 
 ### LineMap
 
@@ -131,9 +129,9 @@ def colorize_pattern(patterns: list, tags: dict): ...
 * The function only has to fill these two containers; its return value (if any) is ignored.
 
 `syntax_import` itself does **not use, require or validate** this function — it is completely
-optional. A future companion project (e.g. a `syntax_import_idle`-style module) is expected to
-call it on the loaded syntax modules, join the collected patterns into one regex and do the
-actual coloring; none of that logic lives here.
+optional. The editor `syntax_import.idle` (section 9) calls it on the loaded syntax modules, joins the
+collected patterns into one regex and does the actual coloring; none of that logic lives in the core
+package.
 
 ## 3. Pipeline and tracebacks
 
@@ -221,10 +219,13 @@ syntax-import file.spy [args...]          # sys.argv = ['file.spy', args...], __
 syntax-import --show-modified file.spy
 syntax-import --dump file.spy             # print transformed code with "new line -> original line"; do not run
 syntax-import --ext .xpy file.xpy         # extension recognized by the import hook (default .spy)
+syntax-import --no-import-hook file.spy  # do not install the import hook
+syntax-import --no-prepare file.spy       # ignore the startup config next to the file (section 10)
 syntax-import --no-color file.spy         # disable color in tracebacks
 ```
 
-The CLI adds the script's directory to `sys.path` and installs the import hook, so a script can
+The CLI applies the file's startup config if it has one (section 10), adds the script's directory to
+`sys.path` and installs the import hook (a path hook in `sys.path_hooks`, see section 10), so a script can
 `import` neighbouring `.spy` modules.
 
 API:
@@ -250,7 +251,7 @@ the same directory takes precedence.
 | `unless.py` | text level: `unless cond:` -> `if not (cond):`, identity line map |
 | `pipe.py` | text + AST level: `x \|> f` -> `f(x)`, `x \|> f(a, _)` -> `f(a, x)`; `\|>` continuation lines (fewer lines, non-identity line map); keeps its marker in `context[__name__]` and injects its statistics as `__syntax_import_variables__[__name__]["stats"]` |
 | `combo.py` | composite module delegating to pipe and unless; shows an ordering conflict and an `after` hook |
-| `*.spy` | scripts: `hello_unless`, `hello_pipe`, `hello_combo`, `error_demo` (traceback line mapping), `use_import_hook` + `mathutils` |
+| `*.spy` | scripts: `hello_unless`, `hello_pipe`, `hello_combo`, `error_demo` (traceback line mapping), `use_import_hook` + `mathutils`, `hello_prepare` (a startup config: `hello_prepare_syntax_prepare.json` and `prepare_lib/`, section 10) |
 
 ```bash
 EX=$(python -c "import os, syntax_import.examples as e; print(os.path.dirname(e.__file__))")
@@ -263,9 +264,13 @@ syntax-import "$EX/error_demo.spy"     # traceback points at lines 13 and 5 of t
 From a source checkout:
 
 ```bash
-pip install .
-python -m unittest discover -s tests -t .
+python -m unittest discover -s tests -t .      # the tests always import src/syntax_import
+python -m pytest tests                          # the same tests under pytest
 ```
+
+The GUI test classes are named `Gui*` (pytest marks them `gui`) and need a display, e.g. `xvfb-run` on Linux. CI
+runs the suite through `.github/scripts/run_tests.py`, which reruns failed tests once and kills hung
+ones; with `SYNTAX_IMPORT_STRICT_SKIPS=1` (set in CI) a skip that `tests/skip_policy.py` does not allow is a failure.
 
 ## 8. Limitations
 
@@ -289,19 +294,21 @@ three steps, available from the toolbar and the *Run* menu:
 | 3. Run | F5 | saves the file, then runs `python -m syntax_import <file> <args>` in a subprocess (like IDLE runs code in a separate process). `sys.argv[1:]` is the list on the *sys.argv* tab (filled with *Add sys.argv...*, see below). stdout/stderr, including the line-mapped and colored tracebacks of the CLI, appear in the *Output* pane; double-click a traceback line to jump to it; a line can be sent to stdin; *Stop* kills the program. |
 
 Errors of steps 1 and 2 (directive errors, syntax errors raised by the editors, a module that
-cannot be imported) are shown in the status bar and highlighted at the right line of the source.
+cannot be imported) are reported in the status bar and in a separate error pane (*Show error*, **F8**), and the
+right line of the source is highlighted. An error in the file's startup config (section 10) is shown the same way.
 
 **sys.path.** Folders can be added to `sys.path` on the *sys.path* tab (or *Options* menu) only by
 choosing them in the folder dialog; there is no free-text entry. They are used by all three steps:
 the worker process (below) that runs steps 1 and 2 and the coloring has the file's folder followed
 by these folders in front of its `sys.path` (changing the list starts a new worker), and step 3
-passes them in `PYTHONPATH` together with the folder of the `syntax_import` package the editor uses.
+passes them in `PYTHONPATH` together with the folder of the `syntax_import` package the editor uses. The folders of
+the file's startup config (section 10) are listed first, cannot be changed, and come before the file's folder.
 
 **Toolbar.** On the left a frame holds the six step buttons in 3 rows x 2 columns (*1. To Python*,
 *2. AST* / *3. Run*, *Stop* / *Show error*, *Clear cache*); on the right two buttons are stacked,
 *Add sys.path folder...* above *Add sys.argv...*; between them a box shows the current `sys.argv[1:]`.
-The toolbar needs about 700 px, so the whole window fits a 1024x768 screen. F5 (run), F6, F7, F8
-(error view) and F9 (clear cache) work as before.
+The toolbar needs about 700 px, so the whole window fits a 1024x768 screen. F5 (run), F6 (to python), F7 (AST), F8
+(error view) and F9 (clear cache) are the shortcuts of the buttons.
 
 **sys.argv[1:].** *Add sys.argv...* (toolbar, *Options* menu or the *sys.argv* tab) asks for a command
 line, splits it into words and **appends** them after the arguments already in the list; clicking it
@@ -406,7 +413,7 @@ working on -- in the deepest traceback frame outside `syntax_import`, a local na
 is an AST node with a line, otherwise any local that is such a node; frames are tried from the
 deepest one upwards. If no location can be found, the code is shown without marks. These marks stay
 while *To Python* is clicked again for the unchanged text; they are removed by a successful step, by
-editing the source, by *Clear cache* and by replacing the text. Step-1 errors behave as before.
+editing the source, by *Clear cache* and by replacing the text. A step-1 error marks only its own line.
 
 **The worker process.** The editor itself never imports a syntax module. Steps 1 and 2 and the
 `colorize_pattern` collection run in one long-lived worker process
@@ -432,7 +439,7 @@ the worker by a new process (the old one is killed) instead of trying to un-impo
   step starts a new worker first. Only the edited file is compared; a change of a syntax module's
   own file is picked up by the next change of the edited file or by *Clear cache*. Coloring requests
   while typing do not count as processing and do not restart the worker;
-* **the sys.path folders (or the file's folder) changed**;
+* **the sys.path folders (or the file's folder) changed**, or **the file's startup config changed** (section 10);
 * **the worker crashed or hung**: a request that gets no answer within 30 seconds (10 for
   coloring) kills the worker; the failure (with the worker's last stderr output) is shown in the
   error pane as stage "worker", and the next request starts a new worker.
@@ -440,6 +447,93 @@ the worker by a new process (the old one is killed) instead of trying to un-impo
 The worker exits when its stdin is closed, so it never outlives the editor; closing the window
 stops it. Step 3 (Run) does not use the worker: it saves the file and runs
 `python -m syntax_import` in a new subprocess, which transforms the saved file from scratch.
+
+## 10. Startup config (`<name>_syntax_prepare.json`)
+
+A file that is run as the main program may have a startup config next to it: for `script.spy` it is
+`script_syntax_prepare.json` in the same folder (the file name without its extension, followed by
+`_syntax_prepare.json`). It is a JSON object with two optional keys:
+
+```json
+{
+    "paths": ["lib", "../shared", "$(git rev-parse --show-toplevel)/tools"],
+    "run": [
+        {"module": "mysetup", "func": "init"},
+        {"module": "pkg.helpers", "func": "Registry.default.load"}
+    ]
+}
+```
+
+* **`paths`** — an array of strings: folders put in front of `sys.path`, in this order, before the
+  script's own folder (duplicates are dropped, the first one wins). A relative path is relative to the
+  folder of the JSON file, not to the current directory. Every result is normalised and made absolute.
+* **A base from a command:** an item that starts with `$(command)` runs the command in a shell
+  (`/bin/sh`, or `cmd.exe` on Windows) with the JSON file's folder as its working directory; the first
+  non-empty line of its standard output, stripped, is the base (relative to the JSON file's folder if
+  it is not absolute). What follows the closing parenthesis must be empty or start with `/` (or `\`)
+  and is joined onto the base: `"$(git rev-parse --show-toplevel)/tools"`. Parentheses inside the
+  command must be balanced (quoted ones do not count). `$$(` at the start of an item stands for a
+  literal `$(`. A command that exits with a non-zero code, prints nothing, or does not finish within 30
+  seconds (it is then stopped with everything it started) is an error that shows its standard error output.
+* **`run`** — an array of objects with the string keys `module` and `func` (no other keys). Each module is
+  imported, the dotted name `func` is looked up one attribute at a time (`"Registry.default.load"` is
+  `module.Registry.default.load`) and the result is called without arguments. The entries run in order,
+  after `paths` were applied and before the file is transformed, so a syntax module can live in one of
+  the `paths` folders and can rely on what `run` set up.
+
+Errors name the JSON file and the failing entry (for example `run[1] (module 'mysetup', func 'init')`):
+invalid JSON, a duplicate or unknown key, a wrong type, an empty path, a name that is not a dotted
+name, a failing command, a module or attribute that cannot be found, an attribute that is not callable,
+and an exception raised by the call (with its traceback).
+
+**Where it applies.** Only to the file that is run as the main program:
+
+* the CLI (`syntax-import file.spy` / `python -m syntax_import file.spy`); a config error is printed and
+  the exit code is 1; `--no-prepare` ignores the config;
+* `syntax_import.run_file(path, prepare=True)` (`prepare=False` is the default), and
+  `syntax_import.apply_prepare(path)` on its own; errors raise `syntax_import.PrepareError`;
+* the editor (`syntax_import.idle`): steps 1 and 2 and the coloring (in the worker process) and step 3
+  (which runs the CLI).
+
+Importing a `.spy` module through the import hook does **not** apply that module's own config: an import
+never changes `sys.path` or runs commands as a side effect.
+
+**Cache.** Resolved paths are cached per JSON file, its modification time and size, and item, so a
+command runs again only when the file changed. Failures are not cached.
+
+**In the editor.** The editor reads the config of the edited file and computes its paths itself (the
+commands run in the editor process; no syntax module is imported there), passes them to the worker, and
+the worker calls the `run` entries when it starts. Errors are shown in the error pane as
+*Startup config error (config / paths / run)*, not as errors of step 1 or 2; while the config has an
+error, steps 1 and 2 show that error. The config's folders are listed at the top of the *sys.path* tab,
+marked `[startup config]`: they cannot be removed or moved (*Remove*, *Up* and *Down* are disabled for
+them), a folder chosen with the folder dialog cannot duplicate them, and the other folders always come
+after them (nothing can be moved above them). Folders are still added only with the folder dialog.
+*Clear cache* (**F9**) forgets the computed paths (the commands run again) and starts a new worker; a
+change of the JSON file also starts a new worker, like a change of the file's code. Step 3 runs the CLI,
+which applies the config again in the new process.
+
+**Example:** `syntax_import/examples/hello_prepare.spy` with `hello_prepare_syntax_prepare.json` puts
+`prepare_lib` in front of `sys.path` and calls `greetings.Greeter.setup` before the script runs:
+
+```bash
+syntax-import "$EX/hello_prepare.spy"      # hello from the startup config
+```
+
+### The import hook lives in `sys.path_hooks`
+
+`install_import_hook()` inserts one path hook at `sys.path_hooks[0]` (nothing is put in
+`sys.meta_path`): for each folder it creates a `FileFinder` with the standard loaders (extension
+modules, `.py`, `.pyc`) followed by the syntax loader for the installed extensions, and it clears the
+cached finders of folders in `sys.path_importer_cache`. `uninstall_import_hook()` removes the hook
+when no configuration is left (and clears those cached finders). Installing and uninstalling are
+idempotent; `install_import_hook()` returns a `SyntaxImportFinder`, the object that describes one
+installed configuration (it is not a `sys.meta_path` entry). The import rules: `sys.path` order across
+folders, a regular `.py` module or package of the same name wins within a folder, and
+`pkg/__init__.spy` does not hide a `pkg.py` next to it. Like `.py` files, `.spy` files are found through
+the finder's directory cache: a file created while the program runs may need
+`importlib.invalidate_caches()`, and names are matched case-sensitively (as for `.py` files) also on
+Windows.
 
 ## License
 

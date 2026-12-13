@@ -1,4 +1,4 @@
-"""Tests of the 0.4.0 editor features: the toolbar layout, sys.argv[1:] handling and search / replace."""
+"""Tests of the editor's features: the toolbar layout, sys.argv[1:] handling and search / replace."""
 
 import os
 import time
@@ -174,7 +174,7 @@ class GuiToolbarLayoutTest(GuiAppCase):
 
     def test_toolbar_fits_a_1024x768_screen(self):
         """The window is limited to 90% of the screen; the whole toolbar needs far less than that of
-        a 1024 px wide screen (it needed 1014 px with the old single row)."""
+        a 1024 px wide screen."""
         app, root = self.app, self.root
         root.update()
         self.assertLessEqual(app.toolbar.winfo_reqwidth() + 16, int(1024 * 0.9))

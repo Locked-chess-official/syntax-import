@@ -47,7 +47,7 @@ class ReadonlyKeyAquaTests(unittest.TestCase):
         self.assertFalse(self.allowed("c", COMMAND), "Alt+C")
         self.assertFalse(self.allowed("a", COMMAND), "Alt+A")
         self.assertTrue(self.allowed("c", 4))
-        self.assertTrue(self.allowed("Left", COMMAND))   # (Alt+Left is allowed, as before)
+        self.assertTrue(self.allowed("Left", COMMAND))   # (Alt+Left is allowed)
 
 
 class GuiMacShortcutsTest(TempModulesMixin):

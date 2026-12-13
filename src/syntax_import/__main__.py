@@ -4,11 +4,12 @@ import argparse
 import os
 import sys
 import traceback
+from typing import Optional, Sequence
 
-from . import core, importer
+from . import core, importer, prepare
 from .core import _SHOW_MODIFIED, _SHOW_ORIGINAL, SyntaxModuleError
 
-_INTERNAL_FILES = {os.path.abspath(getattr(m, "__file__", "") or "") for m in (core, importer)}
+_INTERNAL_FILES = {os.path.abspath(getattr(m, "__file__", "") or "") for m in (core, importer, prepare)}
 _INTERNAL_FILES.add(os.path.abspath(__file__))
 
 
@@ -55,7 +56,7 @@ def _print_exception(exc: BaseException, colorize: bool = False) -> None:
     traceback.print_exception(type(exc), exc, tb, **_colorize_kwargs(colorize))
 
 
-def main(argv=None) -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="syntax-import",
         description="Run an extended Python file that may start with a `syntax import module` directive.",
@@ -67,6 +68,8 @@ def main(argv=None) -> int:
     parser.add_argument("--ext", action="append", default=None,
                         help="file extension recognized by the import hook (repeatable, default .spy)")
     parser.add_argument("--no-import-hook", action="store_true", help="do not install the import hook")
+    parser.add_argument("--no-prepare", action="store_true",
+                        help="ignore the startup config <name>_syntax_prepare.json next to the file")
     parser.add_argument("--no-color", action="store_true",
                         help="print tracebacks without ANSI color codes (by default colors are used only "
                              "when stderr is a color terminal)")
@@ -89,6 +92,15 @@ def main(argv=None) -> int:
     except OSError as exc:
         print("syntax-import: cannot open file %r: %s" % (path, exc), file=sys.stderr)
         return 2
+
+    if not ns.no_prepare:
+        # the startup config: its paths go in front of everything (also the script's folder), then
+        # its run entries are called -- before transform() imports the syntax module
+        try:
+            prepare.apply(path)
+        except prepare.PrepareError as exc:
+            print("syntax-import: " + exc.report().rstrip("\n"), file=sys.stderr)
+            return 1
 
     try:
         result = core.transform(data, path, show=show)

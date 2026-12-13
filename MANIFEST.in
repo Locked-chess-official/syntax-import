@@ -1,4 +1,4 @@
 include LICENSE README.md
 recursive-include tests *.py
-recursive-include src/syntax_import/examples *.spy
+recursive-include src/syntax_import/examples *.spy *.json
 global-exclude __pycache__ *.py[cod]

@@ -7,6 +7,7 @@ Quick start::
     import syntax_import
     syntax_import.run_file("script.spy")
     syntax_import.install_import_hook()   # afterwards ``import xxx`` can load xxx.spy
+    syntax_import.apply_prepare("script.spy")   # apply script_syntax_prepare.json (paths, run)
 
 See README.md for details.
 """
@@ -48,6 +49,8 @@ from .importer import (
     uninstall_import_hook,
 )
 from .linemap import LineMap
+from .prepare import PrepareError
+from .prepare import apply as apply_prepare
 
 __version__ = "0.4.0"
 
@@ -60,4 +63,5 @@ __all__ = [
     "DelegationStep", "delegate_ast", "delegate_text", "make_composite",
     "DEFAULT_EXTENSIONS", "SyntaxImportFinder", "SyntaxImportLoader",
     "install_import_hook", "uninstall_import_hook", "LineMap",
+    "PrepareError", "apply_prepare",
 ]

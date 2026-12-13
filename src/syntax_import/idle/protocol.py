@@ -58,13 +58,18 @@ def read_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
     return obj
 
 
+# ErrorData.step of an error in the startup config (not a step-1 / step-2 error)
+STARTUP_STEP = "startup config"
+
+
 @dataclass
 class ErrorData:
     """A failed step (see :class:`syntax_import.idle.model.StepError`), as plain data."""
 
-    step: str                       # "to python" or "AST"
+    step: str                       # "to python", "AST", or "startup config" (STARTUP_STEP)
     stage: str                      # "directive", "syntax module", "text_editor", "ast.parse",
-                                    # "ast_editor", or "worker" (the worker process failed)
+                                    # "ast_editor", or "worker" (the worker process failed);
+                                    # for "startup config": "config", "paths" or "run"
     text: str                       # plain-text report (no ANSI escapes)
     filename: Optional[str] = None
     lineno: Optional[int] = None
@@ -80,6 +85,16 @@ class ErrorData:
         message = exc.msg if isinstance(exc, SyntaxError) else str(exc)
         return cls(err.step, err.stage, err.text, err.filename, err.lineno, type(exc).__name__, message or "",
                    list(getattr(err, "tp_lines", ())), list(getattr(err, "source_lines", ())))
+
+    @classmethod
+    def from_prepare_error(cls, exc: Any) -> "ErrorData":
+        """A :class:`syntax_import.prepare.PrepareError` (the startup config ``<name>_syntax_prepare.json``)."""
+        return cls(STARTUP_STEP, exc.stage, exc.report(), exc.file, None, type(exc).__name__,
+                   "%s: %s" % (exc.entry, exc.message) if exc.entry else exc.message)
+
+    @property
+    def is_startup_error(self) -> bool:
+        return self.step == STARTUP_STEP
 
     def to_dict(self) -> Dict[str, Any]:
         d = dict(self.__dict__)

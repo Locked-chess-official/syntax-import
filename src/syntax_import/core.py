@@ -33,7 +33,7 @@ import sys
 import tokenize
 import types
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from .linemap import LineMap
 
@@ -188,7 +188,7 @@ _DOTTED_RE = re.compile(r"^[A-Za-z_]\w*(?:[ \t]*\.[ \t]*[A-Za-z_]\w*)*$")
 _SKIP_TOKENS = {tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING}
 
 
-def _iter_logical_lines(text: str):
+def _iter_logical_lines(text: str) -> Iterator[List[tokenize.TokenInfo]]:
     """Yield the significant tokens of each logical line (skipping comments, blank lines, indents)."""
     toks: List[tokenize.TokenInfo] = []
     for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -204,7 +204,7 @@ def _iter_logical_lines(text: str):
         yield toks
 
 
-def _is_directive_tokens(toks) -> bool:
+def _is_directive_tokens(toks: List[tokenize.TokenInfo]) -> bool:
     return (
         len(toks) >= 2
         and toks[0].type == tokenize.NAME
@@ -588,7 +588,7 @@ def inject_variables(namespace: Dict[str, Any], result: "TransformResult") -> No
 
 
 @contextlib.contextmanager
-def _swap_main(module: types.ModuleType, argv: Optional[List[str]]):
+def _swap_main(module: types.ModuleType, argv: Optional[List[str]]) -> Iterator[None]:
     saved_main = sys.modules.get("__main__")
     saved_argv = sys.argv
     sys.modules["__main__"] = module
@@ -634,12 +634,19 @@ def run_source(source: Union[str, bytes], filename: str = "<string>", *, show: s
 
 
 def run_file(path: str, *, show: str = _SHOW_ORIGINAL, module_name: str = "__main__",
-             argv: Optional[List[str]] = None, init_globals: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+             argv: Optional[List[str]] = None, init_globals: Optional[Dict[str, Any]] = None,
+             prepare: bool = False) -> Dict[str, Any]:
     """Read and execute a file (with or without a ``syntax import``); return the module namespace.
 
-    When ``argv`` is not None, ``sys.argv`` is temporarily replaced by it.
+    When ``argv`` is not None, ``sys.argv`` is temporarily replaced by it. With ``prepare=True`` the
+    file's startup config (``<name>_syntax_prepare.json``, see :mod:`syntax_import.prepare`) is
+    applied first: its ``paths`` go to the front of ``sys.path`` (they stay there) and its ``run``
+    entries are called; errors raise :class:`syntax_import.prepare.PrepareError`.
     """
     with open(path, "rb") as f:
         data = f.read()
+    if prepare:
+        from . import prepare as _prepare
+        _prepare.apply(path)
     result = transform(data, path, show=show)
     return exec_transformed(result, module_name=module_name, init_globals=init_globals, argv=argv)

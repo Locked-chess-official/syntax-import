@@ -4,7 +4,8 @@
 The job fails only if a test fails again. Usage::
 
     python .github/scripts/run_tests.py [--label TEXT] [--tests PATH] [--timeout SECONDS]
-                                        [--idle-timeout SECONDS] [--deadline SECONDS]
+                                        [--idle-timeout SECONDS] [--heartbeat SECONDS]
+                                              [--run-timeout SECONDS] [--deadline SECONDS]
                                         [other pytest options, e.g. -m gui]
 
 Reruns. A second pytest run executes exactly the tests that failed in the first one, in a fresh
@@ -19,7 +20,8 @@ crashed one. A hung or crashed test is rerun alone, once; the tests that had not
 run yet are run in a new process, so one hang does not hide the rest. pytest-timeout (when
 installed) fires first with --timeout-method=thread: it dumps the stacks of all threads and kills
 the process even if the main thread is blocked inside Tk (the "signal" method cannot interrupt
-that). --deadline is the wall-clock budget of the whole driver.
+that). --run-timeout limits a single pytest run and
+    --deadline is the wall-clock budget of the whole driver.
 
 Exit status: 0 if every failed test passed on the rerun, 1 otherwise (5: no tests collected).
 A summary is written to $GITHUB_STEP_SUMMARY; ::warning:: / ::error:: annotations are printed.

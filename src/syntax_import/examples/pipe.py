@@ -15,11 +15,11 @@ How it works:
 1. text_editor: rewrites ``|>`` into ``| <marker> |`` (so that Python can parse it) and joins
    continuation lines starting with ``|>`` onto the previous line -- **the line count shrinks**,
    so a non-identity line_map is returned; the marker name is stored in
-   ``context[__name__]["marker"]`` for the ast_editor (every module keeps its own data under its own
-   module name; ``context["__all__"]`` is reserved for syntax_import itself);
+   ``context[__name__]["marker"]`` for the ast_editor (every module keeps its private data under its own
+   module name; public data goes into ``context["__all__"]``, see below);
 2. ast_editor: rewrites BinOps shaped like ``(X | marker) | F`` into function calls.
 
-The pipe statistics are also injected into the executed module: afterwards
+The pipe statistics are also injected into the executed module (through ``context["__all__"]["__inject__"]``): afterwards
 ``__syntax_import_variables__[__name__]["stats"]`` is ``{"pipes": <count>, "joined_lines": <count>}``
 (``__name__`` being this module's name, e.g. ``"syntax_import.examples.pipe"``).
 """

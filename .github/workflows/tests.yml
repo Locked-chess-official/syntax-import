@@ -6,13 +6,14 @@ name: Tests
 #
 # Failed tests are rerun once by .github/scripts/run_tests.py (only the failed tests, in a fresh
 # process); a job fails only if a test fails again. Flaky tests are listed in the job summary.
-# A pytest run that prints nothing for 5 minutes is killed with its whole process tree and the
-# test that was running is named (see the docstring of run_tests.py).
+# A pytest run that prints nothing for --idle-timeout seconds (150 by default, 120 in the GUI jobs) is
+# killed with its whole process tree and the test that was running is named (see the docstring of
+# run_tests.py); with pytest-timeout a single test is also limited (90 s, 60 s in the GUI jobs).
 #
 # SYNTAX_IMPORT_STRICT_SKIPS=1: every skip that is not on the allowlist in tests/skip_policy.py
 # is a failure (Tk / tkinter / idlelib not available, no display, ...), in every job, so a broken
 # environment can never make tests silently disappear. The allowed skips (a feature that does not
-# exist before Python 3.13) is listed in the job summary.
+# exist before Python 3.13) are listed in the job summary.
 
 on:
   push:
@@ -143,7 +144,7 @@ jobs:
 
       # The GUI tests skip themselves when Tk does not work; with SYNTAX_IMPORT_STRICT_SKIPS that is a
       # failure. The toolbar fits the 1024x768 screen of the Windows and macOS runners, so no screen-size
-      # skip is allowed any more.
+      # skip is allowed.
       - name: Run GUI tests on a virtual display (failed tests are rerun once)
         if: runner.os == 'Linux'
         timeout-minutes: 20

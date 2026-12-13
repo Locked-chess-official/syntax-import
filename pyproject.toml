@@ -23,6 +23,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Compilers",
     "Topic :: Software Development :: Interpreters",
     "Topic :: Software Development :: Libraries :: Python Modules",
@@ -44,12 +46,14 @@ packages = ["src/syntax_import"]
 include = [
     "src/syntax_import/**/*.py",
     "src/syntax_import/examples/*.spy",
+    "src/syntax_import/examples/*.json",
 ]
 
 [tool.hatch.build.targets.sdist]
 include = [
     "src/**/*.py",
     "src/syntax_import/examples/*.spy",
+    "src/syntax_import/examples/*.json",
     "tests/**/*.py",
     "pyproject.toml",
     "README.md",

@@ -17,7 +17,7 @@ A ``text_editor`` may return any of the following forms; the framework normalize
 """
 
 import bisect
-from typing import Dict, Iterable, Optional, Union
+from typing import Dict, Iterable, List, Optional, Union
 
 __all__ = ["LineMap", "LineMapLike"]
 
@@ -31,7 +31,7 @@ class LineMap:
         if identity:
             self._identity = True
             self._map: Dict[int, Optional[int]] = {}
-            self._keys = None
+            self._keys: Optional[List[int]] = None
             return
         self._keys = None
         self._identity = False
