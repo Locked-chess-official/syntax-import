@@ -52,7 +52,7 @@ from .linemap import LineMap
 from .prepare import PrepareError
 from .prepare import apply as apply_prepare
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "CurrentSource", "Directive", "DirectiveError", "SyntaxModuleError", "TransformResult",
