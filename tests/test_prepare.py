@@ -141,8 +141,11 @@ class PathTests(PrepareMixin):
         got = self.resolve(["$(%s)" % py_cmd("print('from_cmd')"),
                             "$(%s)/deeper" % py_cmd("print();print('  from_cmd  ');print('ignored')"),
                             "$(%s)" % py_cmd("import os;print(os.getcwd())")])
-        self.assertEqual([os.path.normcase(p) for p in got],
-                         [os.path.normcase(p) for p in (sub, os.path.join(sub, "deeper"), self.folder("."))])
+        # getcwd() reports the real path: on macOS /var is a symlink to /private/var, and on Windows
+        # TEMP may be an 8.3 short name, so compare the real paths
+        real = lambda p: os.path.normcase(os.path.realpath(p))
+        self.assertEqual([real(p) for p in got],
+                         [real(p) for p in (sub, os.path.join(sub, "deeper"), self.folder("."))])
 
     def test_escaped_dollar_is_literal(self):
         base = self.folder(".")
